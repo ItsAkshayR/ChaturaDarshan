@@ -9,7 +9,17 @@ export function SettingsPage() {
   const { user, refresh } = useAuthStore();
   const isAdmin = user?.role === 'admin';
 
-  const [health, setHealth] = useState<{ ffmpeg_available: boolean; ffprobe_available: boolean; torrent_available: boolean; media_root: string } | null>(null);
+  const [health, setHealth] = useState<{
+    ffmpeg_available: boolean;
+    ffprobe_available: boolean;
+    torrent_available: boolean;
+    ai_mode: 'high' | 'low' | 'none';
+    available_auto_categories: string[];
+    media_root: string;
+  } | null>(null);
+  const [aiMode, setAiMode] = useState<'high' | 'low' | 'none'>('none');
+  const [aiModelStatus, setAiModelStatus] = useState<{ model: string; model_status: string } | null>(null);
+  const [availableCats, setAvailableCats] = useState<string[]>(['profanity_blasphemy']);
   const [seedingPolicy, setSeedingPolicy] = useState('until_complete');
   const [tmdbKey, setTmdbKey] = useState('');
   const [aiWorkerURL, setAiWorkerURL] = useState('');
@@ -34,14 +44,18 @@ export function SettingsPage() {
 
   const loadAll = async () => {
     try {
-      const [h, s, libs, fp, wl] = await Promise.all([
+      const [h, s, libs, fp, wl, ai] = await Promise.all([
         api.health(),
         api.getSettings(),
         api.listLibraries(),
         api.getFilterPrefs(),
         api.listWordlists(),
+        api.aiStatus().catch(() => null),
       ]);
       setHealth(h);
+      setAiMode(fp.ai_mode || 'none');
+      setAiModelStatus(ai ? { model: ai.model, model_status: ai.model_status } : null);
+      setAvailableCats(fp.available_auto_categories || ['profanity_blasphemy']);
       setSeedingPolicy(s.settings.torrent_seeding_policy || 'until_complete');
       setTmdbKey(s.settings.tmdb_api_key || '');
       setAiWorkerURL(s.settings.ai_worker_url || '');
@@ -197,6 +211,31 @@ export function SettingsPage() {
             <span className={`rounded-full px-3 py-1 ${health.torrent_available ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'}`}>
               Torrent Engine: {health.torrent_available ? 'Active' : 'Unavailable'}
             </span>
+            <span className={`rounded-full px-3 py-1 uppercase ${aiMode === 'none' ? 'bg-amber-500/15 text-amber-400' : 'bg-indigo-500/15 text-indigo-400'}`}>
+              AI Mode: {aiMode === 'none' ? 'No AI (Transcript Only)' : aiMode === 'high' ? 'High-End AI' : 'Low-End AI'}
+            </span>
+            {aiMode !== 'none' && aiModelStatus && (
+              <span
+                className={`rounded-full px-3 py-1 ${
+                  aiModelStatus.model_status === 'ready'
+                    ? 'bg-emerald-500/15 text-emerald-400'
+                    : aiModelStatus.model_status === 'pulling'
+                    ? 'bg-indigo-500/15 text-indigo-400 animate-pulse'
+                    : 'bg-amber-500/15 text-amber-400'
+                }`}
+              >
+                Model{aiModelStatus.model ? ` (${aiModelStatus.model})` : ''}:{' '}
+                {aiModelStatus.model_status === 'ready'
+                  ? 'Downloaded & Ready (Idle until analysis)'
+                  : aiModelStatus.model_status === 'pulling'
+                  ? 'Pulling…'
+                  : aiModelStatus.model_status === 'missing'
+                  ? 'Not Downloaded (will auto-pull)'
+                  : aiModelStatus.model_status === 'offline'
+                  ? 'AI Worker Offline'
+                  : aiModelStatus.model_status}
+              </span>
+            )}
             <span className="rounded-full bg-zinc-200 px-3 py-1 dark:bg-zinc-800">
               Media Root: {health.media_root}
             </span>
@@ -218,28 +257,51 @@ export function SettingsPage() {
             Save Filters
           </button>
         </div>
+        {aiMode === 'none' && (
+          <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-200">
+            Running in <strong>No AI (Transcript Only)</strong> mode. Only <strong>Profanity / Blasphemy</strong> auto-detection is enabled; visual categories are disabled to avoid false promises (manual Timestamp Editor still works for all categories).
+          </p>
+        )}
         <div className="space-y-2.5">
-          {FILTER_CATEGORIES.map((cat) => (
-            <div key={cat.id} className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-zinc-200 pb-2.5 last:border-0 dark:border-zinc-800">
-              <span className="text-xs font-medium">{cat.label}</span>
-              <div className="flex flex-wrap gap-1">
-                {ACTIONS.map((a) => (
-                  <button
-                    key={a}
-                    type="button"
-                    onClick={() => setRules((prev) => ({ ...prev, [cat.id]: a }))}
-                    className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
-                      rules[cat.id] === a
-                        ? 'border-indigo-500 bg-indigo-600 text-white'
-                        : 'border-zinc-300 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950'
-                    }`}
-                  >
-                    {ACTION_LABELS[a]}
-                  </button>
-                ))}
+          {FILTER_CATEGORIES.map((cat) => {
+            const enabled = availableCats.includes(cat.id);
+            return (
+              <div
+                key={cat.id}
+                className={`flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-zinc-200 pb-2.5 last:border-0 dark:border-zinc-800 ${
+                  enabled ? '' : 'opacity-55'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-medium">{cat.label}</span>
+                  {!enabled && (
+                    <span className="rounded bg-zinc-200 px-1.5 py-0.5 text-[10px] uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+                      Requires AI
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {ACTIONS.map((a) => (
+                    <button
+                      key={a}
+                      type="button"
+                      disabled={!enabled}
+                      onClick={() => setRules((prev) => ({ ...prev, [cat.id]: a }))}
+                      className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                        !enabled
+                          ? 'cursor-not-allowed border-zinc-300 bg-zinc-100 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-600'
+                          : rules[cat.id] === a
+                          ? 'border-indigo-500 bg-indigo-600 text-white'
+                          : 'border-zinc-300 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950'
+                      }`}
+                    >
+                      {ACTION_LABELS[a]}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
 

@@ -18,6 +18,7 @@ type Config struct {
 	FFmpegBin       string
 	FFprobeBin      string
 	HWAccel         string // auto, none, vaapi, nvenc, qsv, videotoolbox
+	AIMode          string // high, low, none
 	AIWorkerURL     string
 	TMDBAPIKey      string
 	AdminUser       string
@@ -41,6 +42,7 @@ func Load() Config {
 		FFmpegBin:       env("CD_FFMPEG_BIN", "ffmpeg"),
 		FFprobeBin:      env("CD_FFPROBE_BIN", "ffprobe"),
 		HWAccel:         env("CD_HW_ACCEL", "auto"),
+		AIMode:          loadAIMode(),
 		AIWorkerURL:     env("CD_AI_WORKER_URL", ""),
 		TMDBAPIKey:      env("CD_TMDB_API_KEY", ""),
 		AdminUser:       env("CD_ADMIN_USER", ""),
@@ -55,6 +57,18 @@ func env(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func loadAIMode() string {
+	switch os.Getenv("CD_AI_MODE") {
+	case "high", "low", "none":
+		return os.Getenv("CD_AI_MODE")
+	default:
+		if os.Getenv("CD_AI_WORKER_URL") != "" {
+			return "low"
+		}
+		return "none"
+	}
 }
 
 func envInt(key string, fallback int) int {

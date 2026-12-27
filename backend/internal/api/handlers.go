@@ -141,6 +141,7 @@ func (s *Server) Router() http.Handler {
 			priv.Delete("/wordlists/{id}", s.requireAdmin(s.handleDeleteWordlist))
 
 			priv.Get("/jobs", s.handleListJobs)
+			priv.Get("/ai/status", s.handleAIStatus)
 
 			// Torrents
 			priv.Get("/torrents", s.handleListTorrents)
@@ -165,17 +166,115 @@ func (s *Server) Router() http.Handler {
 	return r
 }
 
+func (s *Server) effectiveAIMode() string {
+	mode := s.cfg.AIMode
+	if mode == "high" || mode == "low" || mode == "none" {
+		return mode
+	}
+	var workerURL string
+	_ = s.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ai_worker_url'`).Scan(&workerURL)
+	if strings.TrimSpace(workerURL) != "" || strings.TrimSpace(s.cfg.AIWorkerURL) != "" {
+		return "low"
+	}
+	return "none"
+}
+
+func (s *Server) availableAutoCategories() []string {
+	if s.effectiveAIMode() == "none" {
+		// Honest gating: without AI, only transcript/subtitle-based profanity/blasphemy filtering runs automatically.
+		return []string{"profanity_blasphemy"}
+	}
+	return filter.Categories
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_, ffErr := exec.LookPath(s.cfg.FFmpegBin)
 	_, fpErr := exec.LookPath(s.cfg.FFprobeBin)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":            "ok",
-		"version":           "1.0.0",
-		"ffmpeg_available":  ffErr == nil,
-		"ffprobe_available": fpErr == nil,
-		"torrent_available": s.torrents.Available(),
-		"ai_worker_url":     s.cfg.AIWorkerURL,
-		"media_root":        s.cfg.MediaRoot,
+		"status":                    "ok",
+		"version":                   "1.0.0",
+		"ffmpeg_available":          ffErr == nil,
+		"ffprobe_available":         fpErr == nil,
+		"torrent_available":         s.torrents.Available(),
+		"ai_mode":                   s.effectiveAIMode(),
+		"available_auto_categories": s.availableAutoCategories(),
+		"ai_worker_url":             s.cfg.AIWorkerURL,
+		"media_root":                s.cfg.MediaRoot,
+	})
+}
+
+func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
+	mode := s.effectiveAIMode()
+	if mode == "none" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ai_mode":          "none",
+			"worker_reachable": false,
+			"model":            "",
+			"model_status":     "disabled",
+		})
+		return
+	}
+
+	var workerURL string
+	_ = s.db.QueryRowContext(r.Context(), `SELECT value FROM app_settings WHERE key = 'ai_worker_url'`).Scan(&workerURL)
+	workerURL = strings.TrimRight(strings.TrimSpace(workerURL), "/")
+	if workerURL == "" {
+		workerURL = strings.TrimRight(strings.TrimSpace(s.cfg.AIWorkerURL), "/")
+	}
+	if workerURL == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ai_mode":          mode,
+			"worker_reachable": false,
+			"model":            "",
+			"model_status":     "not_configured",
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, workerURL+"/health", nil)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ai_mode":          mode,
+			"worker_reachable": false,
+			"model":            "",
+			"model_status":     "unavailable",
+		})
+		return
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ai_mode":          mode,
+			"worker_reachable": false,
+			"model":            "",
+			"model_status":     "offline",
+		})
+		return
+	}
+	defer resp.Body.Close()
+
+	var wh struct {
+		Status           string `json:"status"`
+		OllamaConfigured bool   `json:"ollama_configured"`
+		OllamaModel      string `json:"ollama_model"`
+		ModelStatus      string `json:"model_status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&wh); err != nil || resp.StatusCode != http.StatusOK {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ai_mode":          mode,
+			"worker_reachable": false,
+			"model":            "",
+			"model_status":     "unavailable",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ai_mode":          mode,
+		"worker_reachable": true,
+		"model":            wh.OllamaModel,
+		"model_status":     wh.ModelStatus,
 	})
 }
 
@@ -968,10 +1067,13 @@ func (s *Server) handleGetFilterPrefs(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	avail := s.availableAutoCategories()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"categories":           filter.Categories,
-		"rules":                rules,
-		"onboarding_completed": u.OnboardingCompleted,
+		"categories":                filter.Categories,
+		"available_auto_categories": avail,
+		"ai_mode":                   s.effectiveAIMode(),
+		"rules":                     rules,
+		"onboarding_completed":      u.OnboardingCompleted,
 	})
 }
 
@@ -984,11 +1086,20 @@ func (s *Server) handleSaveFilterPrefs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	availSet := map[string]bool{}
+	for _, c := range s.availableAutoCategories() {
+		availSet[c] = true
+	}
+	sanitized := map[string]string{}
 	for cat, act := range req.Rules {
 		if !filter.ValidActions[act] {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid action %q for %s", act, cat))
 			return
 		}
+		if !availSet[cat] {
+			act = "allow"
+		}
+		sanitized[cat] = act
 		_, _ = s.db.ExecContext(r.Context(), `
 			INSERT INTO user_filter_rules (user_id, category, action, updated_at)
 			VALUES (?, ?, ?, datetime('now'))
@@ -996,7 +1107,12 @@ func (s *Server) handleSaveFilterPrefs(w http.ResponseWriter, r *http.Request) {
 		`, u.ID, cat, act)
 	}
 	_, _ = s.db.ExecContext(r.Context(), `UPDATE users SET onboarding_completed = 1 WHERE id = ?`, u.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"onboarding_completed": true, "rules": req.Rules})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"onboarding_completed":      true,
+		"ai_mode":                   s.effectiveAIMode(),
+		"available_auto_categories": s.availableAutoCategories(),
+		"rules":                     sanitized,
+	})
 }
 
 func (s *Server) handleGetManifest(w http.ResponseWriter, r *http.Request) {

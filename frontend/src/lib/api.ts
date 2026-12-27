@@ -171,6 +171,8 @@ export const api = {
       ffmpeg_available: boolean;
       ffprobe_available: boolean;
       torrent_available: boolean;
+      ai_mode: 'high' | 'low' | 'none';
+      available_auto_categories: string[];
       ai_worker_url: string;
       media_root: string;
     }>('/api/health'),
@@ -236,11 +238,20 @@ export const api = {
     }),
 
   getFilterPrefs: () =>
-    request<{ categories: string[]; rules: Record<string, FilterAction>; onboarding_completed: boolean }>(
-      '/api/filters/preferences',
-    ),
+    request<{
+      categories: string[];
+      available_auto_categories: string[];
+      ai_mode: 'high' | 'low' | 'none';
+      rules: Record<string, FilterAction>;
+      onboarding_completed: boolean;
+    }>('/api/filters/preferences'),
   saveFilterPrefs: (rules: Record<string, FilterAction>) =>
-    request<{ onboarding_completed: boolean; rules: Record<string, FilterAction> }>('/api/filters/preferences', {
+    request<{
+      onboarding_completed: boolean;
+      ai_mode: 'high' | 'low' | 'none';
+      available_auto_categories: string[];
+      rules: Record<string, FilterAction>;
+    }>('/api/filters/preferences', {
       method: 'PUT',
       body: JSON.stringify({ rules }),
     }),
@@ -261,6 +272,13 @@ export const api = {
     request<{ id: string; term: string }>('/api/wordlists', { method: 'POST', body: JSON.stringify({ term, category }) }),
   deleteWordlist: (id: string) => request<{ status: string }>(`/api/wordlists/${id}`, { method: 'DELETE' }),
   listJobs: () => request<{ jobs: JobRow[] }>('/api/jobs'),
+  aiStatus: () =>
+    request<{
+      ai_mode: 'high' | 'low' | 'none';
+      worker_reachable: boolean;
+      model: string;
+      model_status: 'ready' | 'pulling' | 'missing' | 'unavailable' | 'offline' | 'not_configured' | 'disabled';
+    }>('/api/ai/status'),
 
   listTorrents: () =>
     request<{ available: boolean; seeding_policy: string; torrents: TorrentSnapshot[] }>('/api/torrents'),

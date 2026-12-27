@@ -2,7 +2,7 @@ import os
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from .analyzer import analyze_video
+from .analyzer import analyze_video, get_model_status
 
 app = FastAPI(title="ChaturaDarshan Local AI Worker", version="1.0.0")
 
@@ -18,10 +18,13 @@ class AnalyzeRequest(BaseModel):
 
 @app.get("/health")
 def health():
+    ollama_url = os.getenv("OLLAMA_URL", "").strip()
+    ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b").strip()
     return {
         "status": "ok",
-        "ollama_configured": bool(os.getenv("OLLAMA_URL", "").strip()),
-        "ollama_model": os.getenv("OLLAMA_MODEL", "moondream"),
+        "ollama_configured": bool(ollama_url),
+        "ollama_model": ollama_model,
+        "model_status": get_model_status(ollama_url, ollama_model),
     }
 
 

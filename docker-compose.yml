@@ -4,15 +4,17 @@ services:
     container_name: chaturadarshan
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "${CD_PORT:-8080}:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       - CD_PORT=8080
       - CD_CONFIG_DIR=/config
       - CD_MEDIA_ROOT=/media
       - CD_DOWNLOADS_DIR=/downloads
-      - CD_HW_ACCEL=auto
-      # Uncomment when running with --profile ai:
-      # - CD_AI_WORKER_URL=http://ai-worker:8000
+      - CD_HW_ACCEL=${CD_HW_ACCEL:-auto}
+      - CD_AI_MODE=${CD_AI_MODE:-none}
+      - CD_AI_WORKER_URL=${CD_AI_WORKER_URL:-}
       # Optional: seed initial admin account on first startup instead of web setup wizard:
       # - CD_ADMIN_USER=admin
       # - CD_ADMIN_PASSWORD=change-me-please
@@ -22,21 +24,20 @@ services:
       - ./data/config:/config
       - ./data/media:/media
       - ./data/downloads:/downloads
-    # Optional Intel/AMD VAAPI hardware acceleration on Linux hosts:
-    # devices:
-    #   - /dev/dri:/dev/dri
 
   ai-worker:
     build: ./ai-worker
     container_name: chaturadarshan-ai
     restart: unless-stopped
     profiles: ["ai"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
-      - FLASH_DELTA_THRESHOLD=45
-      - CONFIDENCE_THRESHOLD=0.65
-      # Uncomment when running with --profile ai --profile ollama:
-      # - OLLAMA_URL=http://ollama:11434
-      # - OLLAMA_MODEL=moondream
+      - FLASH_DELTA_THRESHOLD=${FLASH_DELTA_THRESHOLD:-45}
+      - CONFIDENCE_THRESHOLD=${CONFIDENCE_THRESHOLD:-0.65}
+      - SAMPLE_INTERVAL_SEC=${SAMPLE_INTERVAL_SEC:-4}
+      - OLLAMA_URL=${OLLAMA_URL:-}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5vl:3b}
     volumes:
       - ./data/media:/media
       - ./data/downloads:/downloads

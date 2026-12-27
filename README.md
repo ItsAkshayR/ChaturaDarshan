@@ -14,12 +14,11 @@
 
 - **Lightweight Single-Binary + Docker Server:** Go 1.24 backend with embedded React 19 + TypeScript + Tailwind CSS UI and pure-Go SQLite (`WAL` mode).
 - **Universal Playback Pipeline:** 3-tier FFmpeg engine (**Direct Play** HTTP 206, **Remux** `-c:v copy` HLS, **Transcode** H.264 HLS with optional HW acceleration) + on-demand WebVTT subtitles.
-- **Customizable Scene Filtering Engine:**
-  - **First-Login Onboarding Wizard:** Users choose their preferred action (`Allow`, `Mute Audio`, `Blackout Video`, `Blackout + Mute`, or `Skip Scene`) for each category: *Romance/Intimacy*, *Nudity*, *Violence/Fights*, *Gore*, *Horror/Jumpscares*, *Flashing Lights*, *Profanity/Blasphemy*, and *Substance Use*.
+- **Honest, Hardware-Aware Scene Filtering:**
+  - **First-Login Onboarding Wizard:** Users choose their preferred action (`Allow`, `Mute Audio`, `Blackout Video`, `Blackout + Mute`, or `Skip Scene`) for each available category.
+  - **No False Promises:** If you install **No AI Mode**, visual categories are automatically disabled in Onboarding & Settings so only **Profanity / Blasphemy** (transcript/subtitle scan) is presented as automatic. Manual Timestamp Editor remains available for all 8 categories.
   - **Millisecond-Accurate Player Sync:** High-frequency `requestAnimationFrame` loop executes skips, blackouts, and mutes cleanly without stalling playback.
-  - **1:1 `.filter.json` Folder Parity:** Every video file `<name>.<ext>` expects a matching `<name>.filter.json` inside the exact same folder. Missing manifests trigger a clear in-player alert with **Generate Now**, **Open Editor**, or **Play Anyway**.
-  - **Built-in Timestamp Editor:** Mark ranges with `[` / `]` hotkeys, view color-coded timeline markers, save directly to `.filter.json`, and export JSON.
-- **Local AI Analyzer Sidecar (`ai-worker/`):** Optional Python/FastAPI worker with FFmpeg flashing-lights detection, subtitle cue scanning, and pluggable local VLM classification (Ollama e.g. `moondream` / `qwen2.5vl`).
+  - **1:1 `.filter.json` Folder Parity:** Every video file `<name>.<ext>` expects a matching `<name>.filter.json` inside the exact same folder. Missing manifests trigger an in-player alert with **Generate Now**, **Open Editor**, or **Play Anyway**.
 - **Embedded Torrent & Magnet Engine (`anacrolix/torrent`):**
   - Paste a `magnet:?` link or upload a `.torrent` file directly in the **Downloads Dashboard**.
   - Live SSE stats: download speed, upload/seeding speed, percentage, downloaded/total size, and seeded size.
@@ -32,11 +31,21 @@
 
 ---
 
-## Fast Installation (All Operating Systems)
+## Installation Tiers, Trade-offs & Minimum Hardware
 
-### Option 1: Docker Compose (Recommended — Fastest & Easiest)
+The interactive Docker installer lets you pick the right mode for your hardware—so you know exact capabilities and trade-offs up front:
 
-Works identically on **Windows (Docker Desktop)**, **macOS**, and **Linux**.
+| Mode | Model & Sampling | Minimum Hardware | Advantages | Trade-offs | Active Auto-Filter Categories |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1. High-End AI** (`CD_AI_MODE=high`) | `qwen2.5vl:7b` (scene-cut + every 2s) | **16 GB+ RAM**, **8 GB+ GPU VRAM** *(or Apple Silicon M1/M2/M3/M4 16 GB+)*, **~10 GB disk** | Highest accuracy across all visual & audio categories. Best for subtle scenes. | Large download (~5–6 GB) and high RAM/GPU usage. | **All 8 categories** |
+| **2. Low-End Accurate AI** (`CD_AI_MODE=low`) | `qwen2.5vl:3b` (scene-cut + every 4s) | **8 GB RAM**, 4–6 GB VRAM optional (CPU works), **~4 GB disk** | Detects all 8 categories automatically on modest servers and mini-PCs. | Slightly lower accuracy on brief/subtle scenes; slower on CPU-only hosts. | **All 8 categories** |
+| **3. No AI — Transcript Only** (`CD_AI_MODE=none`) | None (`chaturadarshan` only) | **1 GB RAM**, 1–2 CPU cores, **< 300 MB disk** | Instant install, tiny footprint, runs on almost any device. | **Only** subtitle/transcript profanity filtering is automatic; visual categories are disabled in UI. | **`Profanity / Blasphemy` only** *(manual Timestamp Editor still works for all 8)* |
+
+> **Apple Silicon MacBook Tip (M1/M2/M3/M4):** Docker Desktop on macOS cannot pass Apple's GPU into Linux containers, so running Ollama inside Docker on a Mac falls back to slow CPU. When you choose **High-End AI** in `scripts/install.sh` and confirm you are on an Apple Silicon Mac, the installer automatically configures `OLLAMA_URL=http://host.docker.internal:11434` so you can run **native Metal/MLX-accelerated Ollama** on macOS for much faster analysis!
+
+---
+
+## Fast Docker Installation (All Operating Systems)
 
 ```bash
 git clone https://github.com/ItsAkshayR/ChaturaDarshan.git
@@ -46,43 +55,25 @@ cd ChaturaDarshan
 **Linux / macOS:**
 ```bash
 chmod +x scripts/install.sh
-./scripts/install.sh          # Lightweight server (default)
-./scripts/install.sh --ai     # Include Local AI analyzer worker
+./scripts/install.sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-.\scripts\install.ps1         # Lightweight server (default)
-.\scripts\install.ps1 -AI     # Include Local AI analyzer worker
+.\scripts\install.ps1
 ```
 
-**Or run Docker directly:**
-```bash
-docker compose up --build -d
-# Optional: enable Local AI worker (+ optional Ollama VLM)
-docker compose --profile ai up --build -d
-docker compose --profile ai --profile ollama up --build -d
-```
+Both wizards automatically:
+1. Verify **Docker** and **Docker Compose v2** are installed (with direct install links if missing).
+2. Show the 3 modes above with advantages, trade-offs, and minimum specs.
+3. Ask about **Apple Silicon MLX/Metal Ollama** (on macOS/Linux script) or **NVIDIA GPU passthrough** for High-End AI.
+4. Write `.env` and start the exact Docker Compose stack needed.
 
 Open **`http://localhost:8080`** (or `http://<your-server-lan-ip>:8080` from another device) to create your Admin account!
 
 ---
 
-### Option 2: Native Single Binary (No Docker)
-
-Prerequisites: **Go 1.24+**, **Node.js 22+**, and **FFmpeg** (for MKV/HEVC remuxing/transcoding).
-
-| OS | Install FFmpeg |
-| :--- | :--- |
-| **Linux (Ubuntu/Debian)** | `sudo apt-get install -y ffmpeg` |
-| **macOS** | `brew install ffmpeg` |
-| **Windows** | `winget install Gyan.FFmpeg` |
-
-Then run the same installer script (`./scripts/install.sh` on Linux/macOS or `.\scripts\install.ps1` on Windows)—it automatically falls back to building the single static executable with the embedded React UI.
-
----
-
-### Option 3: Fire TV Stick & Android TV App
+## Fire TV Stick & Android TV App
 
 A thin full-screen WebView APK wrapper lives in [`tv-app/`](tv-app/README.md). Build it in Android Studio and sideload via `adb` to launch ChaturaDarshan directly from your TV home screen with Leanback focus support and PIN quick relogin.
 
@@ -94,12 +85,13 @@ A thin full-screen WebView APK wrapper lives in [`tv-app/`](tv-app/README.md). B
 ChaturaDarshan/
 ├── ARCHITECTURE.md          # Complete v3.1 system architecture blueprint
 ├── Dockerfile               # Multi-stage static Go + React + FFmpeg image
-├── docker-compose.yml       # Server + optional Local AI & Ollama profiles
+├── docker-compose.yml       # Env-driven server + optional AI/Ollama profiles
+├── docker-compose.gpu.yml   # NVIDIA CUDA passthrough override for Ollama
 ├── backend/                 # Go server, SQLite, auth, FFmpeg, TMDB, torrents
 ├── frontend/                # React 19 + TypeScript + Vite + Tailwind v4 SPA
-├── ai-worker/               # Optional Python/FastAPI Local AI scene analyzer
+├── ai-worker/               # Python/FastAPI Local AI scene analyzer
 ├── tv-app/                  # Thin Kotlin WebView wrapper for Fire TV / Android TV
-└── scripts/                 # One-command installers (Linux/macOS & Windows)
+└── scripts/                 # Interactive Docker installers (Linux/macOS & Windows)
 ```
 
 ---

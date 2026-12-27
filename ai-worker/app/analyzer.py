@@ -31,6 +31,65 @@ def _to_ms(h: str, m: str, s: str, ms: str) -> int:
     return (int(h) * 3600 + int(m) * 60 + int(s)) * 1000 + int(ms)
 
 
+import threading
+
+_pull_lock = threading.Lock()
+_pulling_models: set[str] = set()
+
+
+def get_model_status(ollama_url: str, model: str) -> str:
+    """Returns ready | pulling | missing | unavailable | not_configured."""
+    if not ollama_url or not model:
+        return "not_configured"
+    with _pull_lock:
+        if model in _pulling_models:
+            return "pulling"
+    base = ollama_url.rstrip("/")
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            tags = client.get(f"{base}/api/tags")
+            if tags.status_code != 200:
+                return "unavailable"
+            names = [m.get("name", "") for m in tags.json().get("models", [])]
+            if any(n == model or n.startswith(model + ":") for n in names):
+                return "ready"
+            return "missing"
+    except Exception:
+        return "unavailable"
+
+
+def unload_ollama_model(ollama_url: str, model: str) -> None:
+    """Explicitly unloads the Ollama model from RAM/VRAM once analysis finishes so idle hardware stays fast."""
+    if not ollama_url or not model:
+        return
+    base = ollama_url.rstrip("/")
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            client.post(f"{base}/api/generate", json={"model": model, "keep_alive": 0, "stream": False})
+    except Exception:
+        pass
+
+
+def ensure_ollama_model(ollama_url: str, model: str) -> None:
+    """Checks if the configured Ollama model is available locally; pulls it automatically if missing."""
+    if not ollama_url or not model:
+        return
+    if get_model_status(ollama_url, model) == "ready":
+        return
+    base = ollama_url.rstrip("/")
+    with _pull_lock:
+        _pulling_models.add(model)
+    try:
+        with httpx.Client(timeout=900.0) as client:
+            client.post(f"{base}/api/pull", json={"name": model, "stream": False})
+    except Exception:
+        # Best-effort; caller will handle unavailable Ollama gracefully.
+        pass
+    finally:
+        with _pull_lock:
+            _pulling_models.discard(model)
+
+
 def detect_flashing_lights(video_path: str, threshold: float = 45.0) -> list[dict[str, Any]]:
     """
     Uses FFmpeg signalstats metadata to detect rapid YAVG luminance swings
@@ -69,7 +128,6 @@ def detect_flashing_lights(video_path: str, threshold: float = 45.0) -> list[dic
         if delta >= threshold:
             flash_hits.append(t_ms)
 
-    # Group bursts of >= 3 rapid luminance swings within 2s windows
     segments: list[dict[str, Any]] = []
     i = 0
     while i < len(flash_hits):
@@ -140,15 +198,18 @@ def classify_keyframes_ollama(
     video_path: str,
     ollama_url: str,
     model: str,
-    interval_sec: int = 10,
+    interval_sec: int = 4,
     min_confidence: float = 0.65,
 ) -> list[dict[str, Any]]:
     """
-    Samples keyframes every `interval_sec` seconds and sends them to a local Ollama VLM
-    (e.g., moondream, qwen2.5vl) for context-aware multi-category classification.
+    Samples keyframes on scene cuts plus every `interval_sec` seconds and sends
+    them to a local Ollama VLM (e.g., qwen2.5vl:7b, qwen2.5vl:3b, moondream)
+    for context-aware multi-category classification.
     """
     if not ollama_url:
         return []
+    ensure_ollama_model(ollama_url, model)
+
     segments: list[dict[str, Any]] = []
     prompt = (
         "Inspect this video frame strictly for content filtering. "
@@ -159,48 +220,56 @@ def classify_keyframes_ollama(
 
     with tempfile.TemporaryDirectory(prefix="cd-ai-") as tmp:
         out_pat = os.path.join(tmp, "frame_%05d.jpg")
+        # Scene-cut aware extraction + regular interval fallback so brief scenes are captured.
+        vf = f"select='gt(scene,0.35)+isnan(prev_selected_t)+gte(t-prev_selected_t,{interval_sec})',scale=512:-1"
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error",
             "-i", video_path,
-            "-vf", f"fps=1/{interval_sec},scale=512:-1",
+            "-vf", vf,
+            "-vsync", "vfr",
             "-q:v", "6",
             out_pat,
         ]
-        subprocess.run(cmd, capture_output=True, timeout=600, check=False)
+        subprocess.run(cmd, capture_output=True, timeout=900, check=False)
         frames = sorted(Path(tmp).glob("frame_*.jpg"))
-        with httpx.Client(timeout=60.0) as client:
-            for idx, frame in enumerate(frames):
-                img_b64 = base64.b64encode(frame.read_bytes()).decode("ascii")
-                try:
-                    resp = client.post(
-                        f"{ollama_url.rstrip('/')}/api/generate",
-                        json={
-                            "model": model,
-                            "prompt": prompt,
-                            "images": [img_b64],
-                            "stream": False,
-                            "format": "json",
-                        },
-                    )
-                    if resp.status_code != 200:
+        try:
+            with httpx.Client(timeout=90.0) as client:
+                for idx, frame in enumerate(frames):
+                    img_b64 = base64.b64encode(frame.read_bytes()).decode("ascii")
+                    try:
+                        resp = client.post(
+                            f"{ollama_url.rstrip('/')}/api/generate",
+                            json={
+                                "model": model,
+                                "prompt": prompt,
+                                "images": [img_b64],
+                                "stream": False,
+                                "format": "json",
+                                "keep_alive": "2m",
+                            },
+                        )
+                        if resp.status_code != 200:
+                            continue
+                        data = json.loads(resp.json().get("response", "{}"))
+                        cat = data.get("category", "none")
+                        conf = float(data.get("confidence", 0.0))
+                        if cat in CATEGORIES and conf >= min_confidence:
+                            start_ms = idx * interval_sec * 1000
+                            segments.append({
+                                "id": f"ai_vlm_{uuid.uuid4().hex[:8]}",
+                                "start_ms": start_ms,
+                                "end_ms": start_ms + interval_sec * 1000,
+                                "category": cat,
+                                "severity": "high" if conf >= 0.85 else "medium",
+                                "confidence": round(conf, 3),
+                                "source": "local_ai",
+                                "note": str(data.get("note", ""))[:120],
+                            })
+                    except Exception:
                         continue
-                    data = json.loads(resp.json().get("response", "{}"))
-                    cat = data.get("category", "none")
-                    conf = float(data.get("confidence", 0.0))
-                    if cat in CATEGORIES and conf >= min_confidence:
-                        start_ms = idx * interval_sec * 1000
-                        segments.append({
-                            "id": f"ai_vlm_{uuid.uuid4().hex[:8]}",
-                            "start_ms": start_ms,
-                            "end_ms": start_ms + interval_sec * 1000,
-                            "category": cat,
-                            "severity": "high" if conf >= 0.85 else "medium",
-                            "confidence": round(conf, 3),
-                            "source": "local_ai",
-                            "note": str(data.get("note", ""))[:120],
-                        })
-                except Exception:
-                    continue
+        finally:
+            # Release GPU/RAM immediately once analysis completes so idle hardware stays fast.
+            unload_ollama_model(ollama_url, model)
     return merge_adjacent_segments(segments)
 
 
@@ -229,14 +298,23 @@ def analyze_video(
 ) -> dict[str, Any]:
     flash_thresh = float(os.getenv("FLASH_DELTA_THRESHOLD", "45"))
     ollama_url = os.getenv("OLLAMA_URL", "").strip()
-    ollama_model = os.getenv("OLLAMA_MODEL", "moondream").strip()
+    ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b").strip()
     min_conf = float(os.getenv("CONFIDENCE_THRESHOLD", "0.65"))
+    interval_sec = int(os.getenv("SAMPLE_INTERVAL_SEC", "4"))
 
     segments: list[dict[str, Any]] = []
     segments.extend(detect_flashing_lights(video_path, flash_thresh))
     segments.extend(scan_sidecar_subtitles(video_path, wordlist))
     if ollama_url:
-        segments.extend(classify_keyframes_ollama(video_path, ollama_url, ollama_model, min_confidence=min_conf))
+        segments.extend(
+            classify_keyframes_ollama(
+                video_path,
+                ollama_url,
+                ollama_model,
+                interval_sec=interval_sec,
+                min_confidence=min_conf,
+            )
+        )
 
     segments = merge_adjacent_segments(segments)
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")

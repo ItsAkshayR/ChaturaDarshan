@@ -273,6 +273,9 @@ func (r *JobRunner) loop() {
 }
 
 func (r *JobRunner) aiWorkerURL() string {
+	if os.Getenv("CD_AI_MODE") == "none" {
+		return ""
+	}
 	var v string
 	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ai_worker_url'`).Scan(&v)
 	v = strings.TrimRight(strings.TrimSpace(v), "/")
