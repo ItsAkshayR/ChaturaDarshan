@@ -1,6 +1,6 @@
 # Build outputs
-bin/
-dist/
+/bin/
+/dist/
 frontend/dist/
 frontend/node_modules/
 backend/chaturadarshan
@@ -8,15 +8,16 @@ backend/internal/web/dist/*
 !backend/internal/web/dist/.gitkeep
 
 # Local runtime data
-data/
-config/
-media/
-downloads/
+/data/
+/config/
+/media/
+/downloads/
 *.db
 *.db-wal
 *.db-shm
 
-# OS / Editor
+# OS / Editor / Build caches
 .DS_Store
 .env
 *.log
+*.tsbuildinfo
