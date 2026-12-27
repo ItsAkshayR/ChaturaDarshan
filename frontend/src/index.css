@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+/* High-contrast D-pad focus rings for Fire TV / Android TV WebView navigation */
+:focus-visible {
+  outline: 2px solid #818cf8;
+  outline-offset: 2px;
+}
+
+body {
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}

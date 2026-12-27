@@ -1,0 +1,23 @@
+services:
+  chaturadarshan:
+    build: .
+    container_name: chaturadarshan
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - CD_PORT=8080
+      - CD_CONFIG_DIR=/config
+      - CD_MEDIA_ROOT=/media
+      - CD_DOWNLOADS_DIR=/downloads
+      - CD_HW_ACCEL=auto
+      # Optional: seed initial admin account on first startup instead of using the web setup wizard
+      # - CD_ADMIN_USER=admin
+      # - CD_ADMIN_PASSWORD=change-me-please
+    volumes:
+      - ./data/config:/config
+      - ./data/media:/media
+      - ./data/downloads:/downloads
+    # Optional Intel/AMD VAAPI hardware acceleration on Linux hosts:
+    # devices:
+    #   - /dev/dri:/dev/dri

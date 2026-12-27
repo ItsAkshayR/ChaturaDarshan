@@ -1,0 +1,22 @@
+# Build outputs
+bin/
+dist/
+frontend/dist/
+frontend/node_modules/
+backend/chaturadarshan
+backend/internal/web/dist/*
+!backend/internal/web/dist/.gitkeep
+
+# Local runtime data
+data/
+config/
+media/
+downloads/
+*.db
+*.db-wal
+*.db-shm
+
+# OS / Editor
+.DS_Store
+.env
+*.log
