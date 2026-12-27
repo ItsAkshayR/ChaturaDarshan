@@ -1,0 +1,418 @@
+package filter
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/media"
+)
+
+// Categories lists all supported filter categories in canonical display order.
+var Categories = []string{
+	"romance_intimacy",
+	"nudity",
+	"violence",
+	"gore",
+	"horror_jumpscare",
+	"flashing_lights",
+	"profanity_blasphemy",
+	"substance_use",
+}
+
+// ValidActions lists allowed playback actions per category.
+var ValidActions = map[string]bool{
+	"allow":         true,
+	"mute":          true,
+	"blackout":      true,
+	"blackout_mute": true,
+	"skip":          true,
+}
+
+// ManifestMedia stores metadata describing the video tied to a .filter.json sidecar.
+type ManifestMedia struct {
+	Title        string `json:"title"`
+	TMDBID       int    `json:"tmdb_id,omitempty"`
+	RuntimeMS    int64  `json:"runtime_ms"`
+	FileHash     string `json:"file_hash"`
+	ReleaseLabel string `json:"release_label"`
+}
+
+// Segment represents a single flagged timestamp interval.
+type Segment struct {
+	ID         string  `json:"id"`
+	StartMS    int64   `json:"start_ms"`
+	EndMS      int64   `json:"end_ms"`
+	Category   string  `json:"category"`
+	Severity   string  `json:"severity"`
+	Confidence float64 `json:"confidence"`
+	Source     string  `json:"source"` // manual | subtitle_scan | local_ai | imported
+	Note       string  `json:"note"`
+}
+
+// Manifest is the portable .filter.json schema stored 1:1 alongside each video file.
+type Manifest struct {
+	SchemaVersion string        `json:"schema_version"`
+	Media         ManifestMedia `json:"media"`
+	Status        string        `json:"status"` // generated_skeleton | subtitle_scanned | local_ai_analyzed | edited | verified
+	GeneratedAt   string        `json:"generated_at"`
+	UpdatedAt     string        `json:"updated_at"`
+	Segments      []Segment     `json:"segments"`
+}
+
+// ReadManifest reads and parses a .filter.json file from disk.
+func ReadManifest(path string) (*Manifest, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var m Manifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("parse filter manifest: %w", err)
+	}
+	if m.Segments == nil {
+		m.Segments = []Segment{}
+	}
+	return &m, nil
+}
+
+// WriteManifest atomically writes a .filter.json file alongside its video.
+func WriteManifest(path string, m *Manifest) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if m.SchemaVersion == "" {
+		m.SchemaVersion = "1.0"
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if m.GeneratedAt == "" {
+		m.GeneratedAt = now
+	}
+	m.UpdatedAt = now
+	if m.Segments == nil {
+		m.Segments = []Segment{}
+	}
+
+	sort.Slice(m.Segments, func(i, j int) bool {
+		if m.Segments[i].StartMS == m.Segments[j].StartMS {
+			return m.Segments[i].EndMS < m.Segments[j].EndMS
+		}
+		return m.Segments[i].StartMS < m.Segments[j].StartMS
+	})
+
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+var cueTimeRe = regexp.MustCompile(`(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})`)
+
+func parseTimeMS(h, m, s, ms string) int64 {
+	hh, _ := strconv.ParseInt(h, 10, 64)
+	mm, _ := strconv.ParseInt(m, 10, 64)
+	ss, _ := strconv.ParseInt(s, 10, 64)
+	mss, _ := strconv.ParseInt(ms, 10, 64)
+	return ((hh*3600+mm*60+ss)*1000 + mss)
+}
+
+// ScanSubtitleFile scans a sidecar .srt or .vtt file for configured wordlist terms.
+func ScanSubtitleFile(subPath string, terms []string, padBeforeMS, padAfterMS int64) []Segment {
+	if len(terms) == 0 {
+		return nil
+	}
+	raw, err := os.ReadFile(subPath)
+	if err != nil {
+		return nil
+	}
+	compiled := make([]*regexp.Regexp, 0, len(terms))
+	for _, t := range terms {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		if re, err := regexp.Compile(`(?i)\b` + regexp.QuoteMeta(t) + `\b`); err == nil {
+			compiled = append(compiled, re)
+		}
+	}
+	if len(compiled) == 0 {
+		return nil
+	}
+
+	blocks := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n\n")
+	var out []Segment
+	for _, blk := range blocks {
+		lines := strings.Split(blk, "\n")
+		var startMS, endMS int64
+		matchedTime := false
+		var textLines []string
+		for _, ln := range lines {
+			if m := cueTimeRe.FindStringSubmatch(ln); m != nil {
+				startMS = parseTimeMS(m[1], m[2], m[3], m[4])
+				endMS = parseTimeMS(m[5], m[6], m[7], m[8])
+				matchedTime = true
+				continue
+			}
+			if matchedTime {
+				textLines = append(textLines, ln)
+			}
+		}
+		if !matchedTime {
+			continue
+		}
+		text := strings.Join(textLines, " ")
+		for _, re := range compiled {
+			if re.MatchString(text) {
+				s := startMS - padBeforeMS
+				if s < 0 {
+					s = 0
+				}
+				out = append(out, Segment{
+					ID:         "sub_" + uuid.NewString()[:8],
+					StartMS:    s,
+					EndMS:      endMS + padAfterMS,
+					Category:   "profanity_blasphemy",
+					Severity:   "medium",
+					Confidence: 0.85,
+					Source:     "subtitle_scan",
+					Note:       "Matched subtitle cue",
+				})
+				break
+			}
+		}
+	}
+	return out
+}
+
+// JobRunner executes async .filter.json generation jobs via Local AI worker or built-in fallback.
+type JobRunner struct {
+	db          *sql.DB
+	defaultURL  string
+	httpClient  *http.Client
+	mu          sync.Mutex
+	queue       chan string
+	stopCh      chan struct{}
+	initialized bool
+}
+
+// NewJobRunner creates and starts a single-concurrency background job runner.
+func NewJobRunner(conn *sql.DB, defaultAIWorkerURL string) *JobRunner {
+	r := &JobRunner{
+		db:          conn,
+		defaultURL:  strings.TrimRight(defaultAIWorkerURL, "/"),
+		httpClient:  &http.Client{Timeout: 30 * time.Minute},
+		queue:       make(chan string, 128),
+		stopCh:      make(chan struct{}),
+		initialized: true,
+	}
+	go r.loop()
+	return r
+}
+
+// Stop stops the job runner loop.
+func (r *JobRunner) Stop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.initialized {
+		close(r.stopCh)
+		r.initialized = false
+	}
+}
+
+// Enqueue creates a job record in SQLite and schedules async .filter.json generation.
+func (r *JobRunner) Enqueue(ctx context.Context, mediaFileID string) (string, error) {
+	jobID := uuid.NewString()
+	_, err := r.db.ExecContext(ctx,
+		`INSERT INTO jobs (id, type, media_file_id, status, progress_pct) VALUES (?, 'ai_analyze', ?, 'queued', 0)`,
+		jobID, mediaFileID,
+	)
+	if err != nil {
+		return "", err
+	}
+	_, _ = r.db.ExecContext(ctx,
+		`UPDATE media_files SET filter_status = 'queued' WHERE id = ?`,
+		mediaFileID,
+	)
+	select {
+	case r.queue <- jobID:
+	default:
+		log.Printf("job queue full; job %s stored in SQLite", jobID)
+	}
+	return jobID, nil
+}
+
+func (r *JobRunner) loop() {
+	for {
+		select {
+		case <-r.stopCh:
+			return
+		case jobID := <-r.queue:
+			r.processJob(jobID)
+		}
+	}
+}
+
+func (r *JobRunner) aiWorkerURL() string {
+	var v string
+	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ai_worker_url'`).Scan(&v)
+	v = strings.TrimRight(strings.TrimSpace(v), "/")
+	if v != "" {
+		return v
+	}
+	return r.defaultURL
+}
+
+func (r *JobRunner) processJob(jobID string) {
+	var fileID string
+	if err := r.db.QueryRow(`SELECT COALESCE(media_file_id, '') FROM jobs WHERE id = ?`, jobID).Scan(&fileID); err != nil || fileID == "" {
+		return
+	}
+
+	_, _ = r.db.Exec(`UPDATE jobs SET status = 'running', progress_pct = 10, updated_at = datetime('now') WHERE id = ?`, jobID)
+	_, _ = r.db.Exec(`UPDATE media_files SET filter_status = 'analyzing' WHERE id = ?`, fileID)
+
+	var (
+		filePath, filterPath, fileHash, title, subJSON string
+		runtimeMS                                      int64
+	)
+	err := r.db.QueryRow(`
+		SELECT mf.file_path, mf.filter_json_path, mf.file_hash, mi.title, mi.runtime_ms, mf.subtitle_tracks_json
+		FROM media_files mf
+		JOIN media_items mi ON mi.id = mf.media_item_id
+		WHERE mf.id = ?
+	`, fileID).Scan(&filePath, &filterPath, &fileHash, &title, &runtimeMS, &subJSON)
+	if err != nil {
+		r.failJob(jobID, fileID, fmt.Sprintf("load media file: %v", err))
+		return
+	}
+	if filterPath == "" {
+		filterPath = media.FilterJSONPath(filePath)
+	}
+
+	// Load configured wordlist terms
+	terms := []string{}
+	rows, err := r.db.Query(`SELECT term FROM wordlists WHERE enabled = 1`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var t string
+			if err := rows.Scan(&t); err == nil {
+				terms = append(terms, t)
+			}
+		}
+	}
+
+	// 1. Try Local AI Worker microservice if configured
+	if workerURL := r.aiWorkerURL(); workerURL != "" {
+		_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 25, updated_at = datetime('now') WHERE id = ?`, jobID)
+		manifest, err := r.callAIWorker(workerURL, filePath, filterPath, title, fileHash, runtimeMS, terms)
+		if err == nil && manifest != nil {
+			if err := WriteManifest(filterPath, manifest); err != nil {
+				r.failJob(jobID, fileID, fmt.Sprintf("write manifest: %v", err))
+				return
+			}
+			r.completeJob(jobID, fileID, filterPath)
+			return
+		}
+		log.Printf("ai-worker unavailable (%v); falling back to built-in scanner for %s", err, filePath)
+	}
+
+	// 2. Built-in fallback: scan sidecar subtitle tracks if present + emit valid .filter.json
+	_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 65, updated_at = datetime('now') WHERE id = ?`, jobID)
+	var subs []media.SubtitleTrack
+	_ = json.Unmarshal([]byte(subJSON), &subs)
+
+	var segments []Segment
+	for _, st := range subs {
+		if st.External && st.Path != "" {
+			segments = append(segments, ScanSubtitleFile(st.Path, terms, 150, 200)...)
+		}
+	}
+	status := "generated_skeleton"
+	if len(segments) > 0 {
+		status = "subtitle_scanned"
+	}
+
+	manifest := &Manifest{
+		SchemaVersion: "1.0",
+		Media: ManifestMedia{
+			Title:     title,
+			RuntimeMS: runtimeMS,
+			FileHash:  fileHash,
+		},
+		Status:   status,
+		Segments: segments,
+	}
+	if err := WriteManifest(filterPath, manifest); err != nil {
+		r.failJob(jobID, fileID, fmt.Sprintf("write manifest: %v", err))
+		return
+	}
+	r.completeJob(jobID, fileID, filterPath)
+}
+
+func (r *JobRunner) callAIWorker(workerURL, filePath, outputPath, title, fileHash string, runtimeMS int64, terms []string) (*Manifest, error) {
+	payload := map[string]any{
+		"video_path":  filePath,
+		"output_path": outputPath,
+		"title":       title,
+		"file_hash":   fileHash,
+		"runtime_ms":  runtimeMS,
+		"wordlist":    terms,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, workerURL+"/analyze", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, fmt.Errorf("ai-worker returned %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var m Manifest
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func (r *JobRunner) completeJob(jobID, fileID, filterPath string) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, _ = r.db.Exec(`UPDATE jobs SET status = 'completed', progress_pct = 100, updated_at = datetime('now') WHERE id = ?`, jobID)
+	_, _ = r.db.Exec(`UPDATE media_files SET filter_json_path = ?, filter_status = 'present', filter_updated_at = ? WHERE id = ?`, filterPath, now, fileID)
+}
+
+func (r *JobRunner) failJob(jobID, fileID, msg string) {
+	log.Printf("job %s failed: %s", jobID, msg)
+	_, _ = r.db.Exec(`UPDATE jobs SET status = 'failed', error_msg = ?, updated_at = datetime('now') WHERE id = ?`, msg, jobID)
+	_, _ = r.db.Exec(`UPDATE media_files SET filter_status = 'error' WHERE id = ?`, fileID)
+}

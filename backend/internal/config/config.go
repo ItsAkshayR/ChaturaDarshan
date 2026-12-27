@@ -11,12 +11,15 @@ type Config struct {
 	Port            string
 	ConfigDir       string
 	DBPath          string
+	ImagesDir       string
 	MediaRoot       string
 	DownloadsDir    string
 	HLSWorkDir      string
 	FFmpegBin       string
 	FFprobeBin      string
 	HWAccel         string // auto, none, vaapi, nvenc, qsv, videotoolbox
+	AIWorkerURL     string
+	TMDBAPIKey      string
 	AdminUser       string
 	AdminPassword   string
 	SessionTTLHours int
@@ -31,12 +34,15 @@ func Load() Config {
 		Port:            env("CD_PORT", "8080"),
 		ConfigDir:       configDir,
 		DBPath:          env("CD_DB_PATH", filepath.Join(configDir, "chaturadarshan.db")),
+		ImagesDir:       env("CD_IMAGES_DIR", filepath.Join(configDir, "images")),
 		MediaRoot:       env("CD_MEDIA_ROOT", "./media"),
 		DownloadsDir:    env("CD_DOWNLOADS_DIR", "./downloads"),
 		HLSWorkDir:      hlsDir,
 		FFmpegBin:       env("CD_FFMPEG_BIN", "ffmpeg"),
 		FFprobeBin:      env("CD_FFPROBE_BIN", "ffprobe"),
 		HWAccel:         env("CD_HW_ACCEL", "auto"),
+		AIWorkerURL:     env("CD_AI_WORKER_URL", ""),
+		TMDBAPIKey:      env("CD_TMDB_API_KEY", ""),
 		AdminUser:       env("CD_ADMIN_USER", ""),
 		AdminPassword:   env("CD_ADMIN_PASSWORD", ""),
 		SessionTTLHours: envInt("CD_SESSION_TTL_HOURS", 24*14),

@@ -1,3 +1,24 @@
+export type FilterAction = 'allow' | 'mute' | 'blackout' | 'blackout_mute' | 'skip';
+
+export const FILTER_CATEGORIES: { id: string; label: string; desc: string }[] = [
+  { id: 'romance_intimacy', label: 'Romance / Intimacy', desc: 'Romantic or intimate scenes' },
+  { id: 'nudity', label: 'Nudity', desc: 'Partial or explicit nudity' },
+  { id: 'violence', label: 'Violence / Fights', desc: 'Physical fights, weapons, combat' },
+  { id: 'gore', label: 'Gore', desc: 'Graphic injuries or blood' },
+  { id: 'horror_jumpscare', label: 'Horror / Jumpscares', desc: 'Sudden scares or disturbing horror' },
+  { id: 'flashing_lights', label: 'Flashing Lights', desc: 'Rapid strobe/photosensitive sequences' },
+  { id: 'profanity_blasphemy', label: 'Profanity / Blasphemy', desc: 'Swear words or religious slurs/blasphemy' },
+  { id: 'substance_use', label: 'Substance Use', desc: 'Alcohol, smoking, or drug scenes' },
+];
+
+export const ACTION_LABELS: Record<FilterAction, string> = {
+  allow: 'Allow',
+  mute: 'Mute Audio',
+  blackout: 'Blackout Video',
+  blackout_mute: 'Blackout + Mute',
+  skip: 'Skip Scene',
+};
+
 export interface AuthUser {
   id: string;
   username: string;
@@ -59,6 +80,64 @@ export interface MediaItem {
   filter_status: 'present' | 'missing' | 'queued' | 'analyzing' | 'error';
   position_ms: number;
   completed: boolean;
+  poster_url?: string;
+  overview?: string;
+  rating?: number;
+}
+
+export interface FilterSegment {
+  id: string;
+  start_ms: number;
+  end_ms: number;
+  category: string;
+  severity: string;
+  confidence: number;
+  source: string;
+  note: string;
+}
+
+export interface FilterManifest {
+  schema_version: string;
+  media: {
+    title: string;
+    tmdb_id?: number;
+    runtime_ms: number;
+    file_hash: string;
+    release_label: string;
+  };
+  status: string;
+  generated_at: string;
+  updated_at: string;
+  segments: FilterSegment[];
+}
+
+export interface TorrentSnapshot {
+  id: string;
+  info_hash: string;
+  name: string;
+  save_path: string;
+  status: string;
+  progress_pct: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  uploaded_bytes: number;
+  download_bps: number;
+  upload_bps: number;
+  seeding_policy: string;
+  seeding_stopped: boolean;
+  filter_enqueued: boolean;
+  paused: boolean;
+}
+
+export interface JobRow {
+  id: string;
+  type: string;
+  media_file_id: string;
+  title: string;
+  status: string;
+  progress_pct: number;
+  error_msg: string;
+  updated_at: string;
 }
 
 export interface StreamStartResponse {
@@ -86,9 +165,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () =>
-    request<{ status: string; version: string; ffmpeg_available: boolean; ffprobe_available: boolean; media_root: string }>(
-      '/api/health',
-    ),
+    request<{
+      status: string;
+      version: string;
+      ffmpeg_available: boolean;
+      ffprobe_available: boolean;
+      torrent_available: boolean;
+      ai_worker_url: string;
+      media_root: string;
+    }>('/api/health'),
   authStatus: () => request<AuthStatus>('/api/auth/status'),
   setupAdmin: (username: string, password: string, pin: string) =>
     request<{ user: AuthUser }>('/api/auth/setup', {
@@ -109,6 +194,8 @@ export const api = {
   forgetDevice: () => request<{ status: string }>('/api/auth/forget-device', { method: 'POST' }),
   setPIN: (pin: string) =>
     request<{ has_pin: boolean }>('/api/auth/pin', { method: 'POST', body: JSON.stringify({ pin }) }),
+  setTheme: (theme: 'dark' | 'light') =>
+    request<{ theme: 'dark' | 'light' }>('/api/auth/theme', { method: 'PUT', body: JSON.stringify({ theme }) }),
 
   getSettings: () => request<{ settings: Record<string, string> }>('/api/settings'),
   updateSettings: (settings: Record<string, string>) =>
@@ -141,11 +228,56 @@ export const api = {
     return request<{ items: MediaItem[] }>(`/api/media${qs ? `?${qs}` : ''}`);
   },
   getMedia: (id: string) => request<{ item: MediaItem }>(`/api/media/${id}`),
+  tmdbMatch: (id: string) => request<{ metadata: Record<string, unknown> }>(`/api/media/${id}/tmdb-match`, { method: 'POST' }),
   saveProgress: (id: string, position_ms: number, completed: boolean) =>
     request<{ status: string }>(`/api/media/${id}/progress`, {
       method: 'POST',
       body: JSON.stringify({ position_ms, completed }),
     }),
+
+  getFilterPrefs: () =>
+    request<{ categories: string[]; rules: Record<string, FilterAction>; onboarding_completed: boolean }>(
+      '/api/filters/preferences',
+    ),
+  saveFilterPrefs: (rules: Record<string, FilterAction>) =>
+    request<{ onboarding_completed: boolean; rules: Record<string, FilterAction> }>('/api/filters/preferences', {
+      method: 'PUT',
+      body: JSON.stringify({ rules }),
+    }),
+  getManifest: (fileId: string) =>
+    request<{ status: 'present' | 'missing'; path: string; manifest: FilterManifest | null }>(
+      `/api/filters/media/${fileId}`,
+    ),
+  saveManifest: (fileId: string, manifest: FilterManifest) =>
+    request<{ status: string; manifest: FilterManifest }>(`/api/filters/media/${fileId}`, {
+      method: 'PUT',
+      body: JSON.stringify(manifest),
+    }),
+  generateManifest: (fileId: string) =>
+    request<{ job_id: string; status: string }>(`/api/filters/media/${fileId}/generate`, { method: 'POST' }),
+
+  listWordlists: () => request<{ terms: { id: string; term: string; category: string; enabled: boolean }[] }>('/api/wordlists'),
+  addWordlist: (term: string, category = 'profanity_blasphemy') =>
+    request<{ id: string; term: string }>('/api/wordlists', { method: 'POST', body: JSON.stringify({ term, category }) }),
+  deleteWordlist: (id: string) => request<{ status: string }>(`/api/wordlists/${id}`, { method: 'DELETE' }),
+  listJobs: () => request<{ jobs: JobRow[] }>('/api/jobs'),
+
+  listTorrents: () =>
+    request<{ available: boolean; seeding_policy: string; torrents: TorrentSnapshot[] }>('/api/torrents'),
+  addMagnet: (magnet: string) =>
+    request<{ torrent: TorrentSnapshot }>('/api/torrents/magnet', { method: 'POST', body: JSON.stringify({ magnet }) }),
+  uploadTorrent: async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/torrents/upload', { method: 'POST', credentials: 'include', body: fd });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data as { error?: string }).error || `Upload failed (${res.status})`);
+    return data as { torrent: TorrentSnapshot };
+  },
+  pauseTorrent: (hash: string) => request<{ status: string }>(`/api/torrents/${hash}/pause`, { method: 'POST' }),
+  resumeTorrent: (hash: string) => request<{ status: string }>(`/api/torrents/${hash}/resume`, { method: 'POST' }),
+  removeTorrent: (hash: string, deleteFiles = false) =>
+    request<{ status: string }>(`/api/torrents/${hash}${deleteFiles ? '?delete_files=1' : ''}`, { method: 'DELETE' }),
 
   startStream: (fileId: string, startSec = 0) => {
     const v = document.createElement('video');
@@ -176,6 +308,15 @@ export function formatDuration(ms: number): string {
   const s = totalSec % 60;
   if (h > 0) return `${h}h ${m}m`;
   return `${m}m ${s.toString().padStart(2, '0')}s`;
+}
+
+export function formatTimestamp(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+  return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
 export function formatBytes(bytes: number): string {

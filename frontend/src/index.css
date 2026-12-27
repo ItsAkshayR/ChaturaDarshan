@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
 /* High-contrast D-pad focus rings for Fire TV / Android TV WebView navigation */
 :focus-visible {
   outline: 2px solid #818cf8;

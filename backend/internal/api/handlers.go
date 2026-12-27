@@ -21,8 +21,11 @@ import (
 
 	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/auth"
 	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/config"
+	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/filter"
 	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/media"
 	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/stream"
+	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/tmdb"
+	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/torrent"
 )
 
 const (
@@ -44,21 +47,35 @@ type AuthUser struct {
 	HasPIN              bool   `json:"has_pin"`
 }
 
-// Server wires HTTP handlers to SQLite, streaming manager, and config.
+// Server wires HTTP handlers to SQLite, streaming, filters, TMDB, and torrents.
 type Server struct {
-	cfg     config.Config
-	db      *sql.DB
-	streams *stream.Manager
-	spa     http.Handler
+	cfg      config.Config
+	db       *sql.DB
+	streams  *stream.Manager
+	jobs     *filter.JobRunner
+	tmdb     *tmdb.Client
+	torrents *torrent.Manager
+	spa      http.Handler
 }
 
 // NewServer constructs a configured API server.
-func NewServer(cfg config.Config, conn *sql.DB, streams *stream.Manager, spa http.Handler) *Server {
+func NewServer(
+	cfg config.Config,
+	conn *sql.DB,
+	streams *stream.Manager,
+	jobs *filter.JobRunner,
+	tmdbClient *tmdb.Client,
+	torrents *torrent.Manager,
+	spa http.Handler,
+) *Server {
 	return &Server{
-		cfg:     cfg,
-		db:      conn,
-		streams: streams,
-		spa:     spa,
+		cfg:      cfg,
+		db:       conn,
+		streams:  streams,
+		jobs:     jobs,
+		tmdb:     tmdbClient,
+		torrents: torrents,
+		spa:      spa,
 	}
 }
 
@@ -68,10 +85,15 @@ func (s *Server) Router() http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.RequestID)
-	r.Use(middleware.Timeout(60 * time.Second))
+
+	// Long-lived SSE endpoint outside request timeout middleware.
+	r.With(s.requireAuth).Get("/api/torrents/events", s.handleTorrentEvents)
 
 	r.Route("/api", func(api chi.Router) {
+		api.Use(middleware.Timeout(60 * time.Second))
+
 		api.Get("/health", s.handleHealth)
+		api.Get("/images/{filename}", s.handleCachedImage)
 
 		// Public Auth endpoints
 		api.Get("/auth/status", s.handleAuthStatus)
@@ -86,12 +108,15 @@ func (s *Server) Router() http.Handler {
 			priv.Use(s.requireAuth)
 
 			priv.Post("/auth/pin", s.handleSetPIN)
+			priv.Put("/auth/theme", s.handleSetTheme)
+
 			priv.Get("/settings", s.handleGetSettings)
 			priv.Put("/settings", s.requireAdmin(s.handleUpdateSettings))
 
 			priv.Get("/admin/users", s.requireAdmin(s.handleListUsers))
 			priv.Post("/admin/users", s.requireAdmin(s.handleCreateUser))
 
+			// Libraries & Media
 			priv.Get("/libraries", s.handleListLibraries)
 			priv.Post("/libraries", s.requireAdmin(s.handleCreateLibrary))
 			priv.Post("/libraries/{id}/scan", s.requireAdmin(s.handleScanLibrary))
@@ -100,7 +125,32 @@ func (s *Server) Router() http.Handler {
 			priv.Get("/media", s.handleListMedia)
 			priv.Get("/media/{id}", s.handleGetMedia)
 			priv.Post("/media/{id}/progress", s.handleSaveProgress)
+			priv.Post("/media/{id}/tmdb-match", s.requireAdmin(s.handleTMDBMatch))
 
+			// Scene Filters & Onboarding
+			priv.Get("/filters/preferences", s.handleGetFilterPrefs)
+			priv.Put("/filters/preferences", s.handleSaveFilterPrefs)
+			priv.Get("/filters/media/{fileId}", s.handleGetManifest)
+			priv.Put("/filters/media/{fileId}", s.handleSaveManifest)
+			priv.Post("/filters/media/{fileId}/generate", s.handleGenerateManifest)
+			priv.Get("/filters/media/{fileId}/export", s.handleExportManifest)
+			priv.Post("/filters/media/{fileId}/import", s.handleImportManifest)
+
+			priv.Get("/wordlists", s.handleListWordlists)
+			priv.Post("/wordlists", s.requireAdmin(s.handleAddWordlist))
+			priv.Delete("/wordlists/{id}", s.requireAdmin(s.handleDeleteWordlist))
+
+			priv.Get("/jobs", s.handleListJobs)
+
+			// Torrents
+			priv.Get("/torrents", s.handleListTorrents)
+			priv.Post("/torrents/magnet", s.handleAddMagnet)
+			priv.Post("/torrents/upload", s.handleUploadTorrent)
+			priv.Post("/torrents/{hash}/pause", s.handlePauseTorrent)
+			priv.Post("/torrents/{hash}/resume", s.handleResumeTorrent)
+			priv.Delete("/torrents/{hash}", s.handleRemoveTorrent)
+
+			// Streaming
 			priv.Post("/stream/{fileId}/start", s.handleStartStream)
 			priv.Get("/stream/{fileId}/direct", s.handleDirectStream)
 			priv.Get("/stream/{fileId}/subtitles/{trackIdx}.vtt", s.handleSubtitleVTT)
@@ -120,11 +170,24 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_, fpErr := exec.LookPath(s.cfg.FFprobeBin)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":            "ok",
-		"version":           "0.1.0-phase1",
+		"version":           "1.0.0",
 		"ffmpeg_available":  ffErr == nil,
 		"ffprobe_available": fpErr == nil,
+		"torrent_available": s.torrents.Available(),
+		"ai_worker_url":     s.cfg.AIWorkerURL,
 		"media_root":        s.cfg.MediaRoot,
 	})
+}
+
+func (s *Server) handleCachedImage(w http.ResponseWriter, r *http.Request) {
+	name := filepath.Base(chi.URLParam(r, "filename"))
+	target := filepath.Join(s.cfg.ImagesDir, name)
+	if !strings.HasPrefix(target, s.cfg.ImagesDir+string(filepath.Separator)) {
+		writeErr(w, http.StatusForbidden, "invalid image path")
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	http.ServeFile(w, r, target)
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
@@ -379,6 +442,27 @@ func (s *Server) handleSetPIN(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"has_pin": true})
 }
 
+func (s *Server) handleSetTheme(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var req struct {
+		Theme string `json:"theme"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Theme != "dark" && req.Theme != "light" {
+		writeErr(w, http.StatusBadRequest, "theme must be dark or light")
+		return
+	}
+	_, err := s.db.ExecContext(r.Context(), `UPDATE users SET theme = ? WHERE id = ?`, req.Theme, u.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to update theme")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"theme": req.Theme})
+}
+
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.QueryContext(r.Context(),
 		`SELECT id, username, role, onboarding_completed, theme, CASE WHEN pin_hash IS NOT NULL AND pin_hash != '' THEN 1 ELSE 0 END FROM users ORDER BY created_at ASC`,
@@ -484,7 +568,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.db.ExecContext(r.Context(),
 			`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
 			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-			k, v,
+			k, strings.TrimSpace(v),
 		)
 	}
 	s.handleGetSettings(w, r)
@@ -571,6 +655,9 @@ func (s *Server) handleCreateLibrary(w http.ResponseWriter, r *http.Request) {
 	if scanErr != nil {
 		log.Printf("initial scan error for %s: %v", req.Path, scanErr)
 	}
+	// Auto-enqueue .filter.json generation for any newly discovered videos missing sidecars.
+	s.enqueueMissingInLibrary(r.Context(), id)
+
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"library": map[string]string{"id": id, "name": req.Name, "path": req.Path, "type": req.Type},
 		"scan":    scanRes,
@@ -589,7 +676,30 @@ func (s *Server) handleScanLibrary(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("scan failed: %v", err))
 		return
 	}
+	s.enqueueMissingInLibrary(r.Context(), id)
 	writeJSON(w, http.StatusOK, map[string]any{"scan": res})
+}
+
+func (s *Server) enqueueMissingInLibrary(ctx context.Context, libraryID string) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT mf.id FROM media_files mf
+		JOIN media_items mi ON mi.id = mf.media_item_id
+		WHERE mi.library_id = ? AND mf.filter_status = 'missing'
+	`, libraryID)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var fid string
+		if err := rows.Scan(&fid); err == nil {
+			ids = append(ids, fid)
+		}
+	}
+	for _, fid := range ids {
+		_, _ = s.jobs.Enqueue(ctx, fid)
+	}
 }
 
 func (s *Server) handleDeleteLibrary(w http.ResponseWriter, r *http.Request) {
@@ -617,10 +727,12 @@ func (s *Server) handleListMedia(w http.ResponseWriter, r *http.Request) {
 			mi.id, mi.library_id, mi.type, mi.title, COALESCE(mi.year, 0), mi.runtime_ms,
 			mf.id, mf.folder_path, mf.file_path, mf.size_bytes, mf.container, mf.video_codec,
 			mf.width, mf.height, mf.filter_json_path, mf.filter_status,
-			COALESCE(wp.position_ms, 0), COALESCE(wp.completed, 0)
+			COALESCE(wp.position_ms, 0), COALESCE(wp.completed, 0),
+			COALESCE(tm.poster_file, ''), COALESCE(tm.overview, ''), COALESCE(tm.rating, 0)
 		FROM media_items mi
 		JOIN media_files mf ON mf.media_item_id = mi.id
 		LEFT JOIN watch_progress wp ON wp.media_item_id = mi.id AND wp.user_id = ?
+		LEFT JOIN tmdb_metadata tm ON tm.media_item_id = mi.id
 		WHERE 1=1
 	`
 	args := []any{u.ID}
@@ -642,36 +754,43 @@ func (s *Server) handleListMedia(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	type mediaRow struct {
-		ID             string `json:"id"`
-		LibraryID      string `json:"library_id"`
-		Type           string `json:"type"`
-		Title          string `json:"title"`
-		Year           int    `json:"year"`
-		RuntimeMS      int64  `json:"runtime_ms"`
-		FileID         string `json:"file_id"`
-		FolderPath     string `json:"folder_path"`
-		FilePath       string `json:"file_path"`
-		SizeBytes      int64  `json:"size_bytes"`
-		Container      string `json:"container"`
-		VideoCodec     string `json:"video_codec"`
-		Width          int    `json:"width"`
-		Height         int    `json:"height"`
-		FilterJSONPath string `json:"filter_json_path"`
-		FilterStatus   string `json:"filter_status"`
-		PositionMS     int64  `json:"position_ms"`
-		Completed      bool   `json:"completed"`
+		ID             string  `json:"id"`
+		LibraryID      string  `json:"library_id"`
+		Type           string  `json:"type"`
+		Title          string  `json:"title"`
+		Year           int     `json:"year"`
+		RuntimeMS      int64   `json:"runtime_ms"`
+		FileID         string  `json:"file_id"`
+		FolderPath     string  `json:"folder_path"`
+		FilePath       string  `json:"file_path"`
+		SizeBytes      int64   `json:"size_bytes"`
+		Container      string  `json:"container"`
+		VideoCodec     string  `json:"video_codec"`
+		Width          int     `json:"width"`
+		Height         int     `json:"height"`
+		FilterJSONPath string  `json:"filter_json_path"`
+		FilterStatus   string  `json:"filter_status"`
+		PositionMS     int64   `json:"position_ms"`
+		Completed      bool    `json:"completed"`
+		PosterURL      string  `json:"poster_url,omitempty"`
+		Overview       string  `json:"overview,omitempty"`
+		Rating         float64 `json:"rating,omitempty"`
 	}
 	items := []mediaRow{}
 	for rows.Next() {
 		var m mediaRow
 		var comp int
+		var posterFile string
 		if err := rows.Scan(
 			&m.ID, &m.LibraryID, &m.Type, &m.Title, &m.Year, &m.RuntimeMS,
 			&m.FileID, &m.FolderPath, &m.FilePath, &m.SizeBytes, &m.Container, &m.VideoCodec,
 			&m.Width, &m.Height, &m.FilterJSONPath, &m.FilterStatus,
-			&m.PositionMS, &comp,
+			&m.PositionMS, &comp, &posterFile, &m.Overview, &m.Rating,
 		); err == nil {
 			m.Completed = comp == 1
+			if posterFile != "" {
+				m.PosterURL = "/api/images/" + posterFile
+			}
 			items = append(items, m)
 		}
 	}
@@ -685,9 +804,10 @@ func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
 	var (
 		title, itemType, libID, fileID, folderPath, filePath string
 		container, videoCodec, audioJSON, subJSON            string
-		filterJSONPath, filterStatus                         string
+		filterJSONPath, filterStatus, posterFile, overview   string
 		year, width, height, completed                       int
 		runtimeMS, sizeBytes, bitrate, posMS                 int64
+		rating                                               float64
 	)
 	err := s.db.QueryRowContext(r.Context(), `
 		SELECT
@@ -695,26 +815,30 @@ func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
 			mf.id, mf.folder_path, mf.file_path, mf.size_bytes, mf.container, mf.video_codec,
 			mf.audio_codecs_json, mf.subtitle_tracks_json, mf.bitrate, mf.width, mf.height,
 			mf.filter_json_path, mf.filter_status,
-			COALESCE(wp.position_ms, 0), COALESCE(wp.completed, 0)
+			COALESCE(wp.position_ms, 0), COALESCE(wp.completed, 0),
+			COALESCE(tm.poster_file, ''), COALESCE(tm.overview, ''), COALESCE(tm.rating, 0)
 		FROM media_items mi
 		JOIN media_files mf ON mf.media_item_id = mi.id
 		LEFT JOIN watch_progress wp ON wp.media_item_id = mi.id AND wp.user_id = ?
+		LEFT JOIN tmdb_metadata tm ON tm.media_item_id = mi.id
 		WHERE mi.id = ?
 	`, u.ID, id).Scan(
 		&libID, &itemType, &title, &year, &runtimeMS,
 		&fileID, &folderPath, &filePath, &sizeBytes, &container, &videoCodec,
 		&audioJSON, &subJSON, &bitrate, &width, &height,
 		&filterJSONPath, &filterStatus, &posMS, &completed,
+		&posterFile, &overview, &rating,
 	)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "media item not found")
 		return
 	}
 
-	// Re-check .filter.json parity live on disk.
-	liveStatus := "missing"
+	liveStatus := filterStatus
 	if st, err := os.Stat(filterJSONPath); err == nil && !st.IsDir() {
 		liveStatus = "present"
+	} else if filterStatus == "present" {
+		liveStatus = "missing"
 	}
 	if liveStatus != filterStatus {
 		_, _ = s.db.ExecContext(r.Context(), `UPDATE media_files SET filter_status = ? WHERE id = ?`, liveStatus, fileID)
@@ -725,6 +849,11 @@ func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
 	var subs []media.SubtitleTrack
 	_ = json.Unmarshal([]byte(audioJSON), &audioCodecs)
 	_ = json.Unmarshal([]byte(subJSON), &subs)
+
+	posterURL := ""
+	if posterFile != "" {
+		posterURL = "/api/images/" + posterFile
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"item": map[string]any{
@@ -749,8 +878,46 @@ func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
 			"filter_status":    filterStatus,
 			"position_ms":      posMS,
 			"completed":        completed == 1,
+			"poster_url":       posterURL,
+			"overview":         overview,
+			"rating":           rating,
 		},
 	})
+}
+
+func (s *Server) handleTMDBMatch(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var title, itemType string
+	var year sql.NullInt64
+	if err := s.db.QueryRowContext(r.Context(), `SELECT title, type, year FROM media_items WHERE id = ?`, id).Scan(&title, &itemType, &year); err != nil {
+		writeErr(w, http.StatusNotFound, "media item not found")
+		return
+	}
+	var apiKey string
+	_ = s.db.QueryRowContext(r.Context(), `SELECT value FROM app_settings WHERE key = 'tmdb_api_key'`).Scan(&apiKey)
+	if apiKey == "" {
+		apiKey = s.cfg.TMDBAPIKey
+	}
+	res, err := s.tmdb.SearchAndCache(r.Context(), apiKey, title, int(year.Int64), itemType)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	genresJSON, _ := json.Marshal(res.Genres)
+	_, err = s.db.ExecContext(r.Context(), `
+		INSERT INTO tmdb_metadata (media_item_id, tmdb_id, overview, poster_file, backdrop_file, genres_json, release_date, rating, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		ON CONFLICT(media_item_id) DO UPDATE SET
+			tmdb_id = excluded.tmdb_id, overview = excluded.overview,
+			poster_file = excluded.poster_file, backdrop_file = excluded.backdrop_file,
+			genres_json = excluded.genres_json, release_date = excluded.release_date,
+			rating = excluded.rating, updated_at = datetime('now')
+	`, id, res.TMDBID, res.Overview, res.PosterFile, res.BackdropFile, string(genresJSON), res.ReleaseDate, res.Rating)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to save TMDB metadata")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"metadata": res})
 }
 
 func (s *Server) handleSaveProgress(w http.ResponseWriter, r *http.Request) {
@@ -783,6 +950,338 @@ func (s *Server) handleSaveProgress(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
 }
 
+// --- Scene Filtering Preferences & Sidecar Manifests ---
+
+func (s *Server) handleGetFilterPrefs(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	rules := map[string]string{}
+	for _, cat := range filter.Categories {
+		rules[cat] = "allow"
+	}
+	rows, err := s.db.QueryContext(r.Context(), `SELECT category, action FROM user_filter_rules WHERE user_id = ?`, u.ID)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var cat, act string
+			if err := rows.Scan(&cat, &act); err == nil {
+				rules[cat] = act
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"categories":           filter.Categories,
+		"rules":                rules,
+		"onboarding_completed": u.OnboardingCompleted,
+	})
+}
+
+func (s *Server) handleSaveFilterPrefs(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var req struct {
+		Rules map[string]string `json:"rules"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	for cat, act := range req.Rules {
+		if !filter.ValidActions[act] {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid action %q for %s", act, cat))
+			return
+		}
+		_, _ = s.db.ExecContext(r.Context(), `
+			INSERT INTO user_filter_rules (user_id, category, action, updated_at)
+			VALUES (?, ?, ?, datetime('now'))
+			ON CONFLICT(user_id, category) DO UPDATE SET action = excluded.action, updated_at = datetime('now')
+		`, u.ID, cat, act)
+	}
+	_, _ = s.db.ExecContext(r.Context(), `UPDATE users SET onboarding_completed = 1 WHERE id = ?`, u.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"onboarding_completed": true, "rules": req.Rules})
+}
+
+func (s *Server) handleGetManifest(w http.ResponseWriter, r *http.Request) {
+	fileID := chi.URLParam(r, "fileId")
+	var filterPath string
+	if err := s.db.QueryRowContext(r.Context(), `SELECT filter_json_path FROM media_files WHERE id = ?`, fileID).Scan(&filterPath); err != nil {
+		writeErr(w, http.StatusNotFound, "media file not found")
+		return
+	}
+	m, err := filter.ReadManifest(filterPath)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "missing", "path": filterPath, "manifest": nil})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "present", "path": filterPath, "manifest": m})
+}
+
+func (s *Server) handleSaveManifest(w http.ResponseWriter, r *http.Request) {
+	fileID := chi.URLParam(r, "fileId")
+	var (
+		filterPath, fileHash, title string
+		runtimeMS                   int64
+	)
+	err := s.db.QueryRowContext(r.Context(), `
+		SELECT mf.filter_json_path, mf.file_hash, mi.title, mi.runtime_ms
+		FROM media_files mf
+		JOIN media_items mi ON mi.id = mf.media_item_id
+		WHERE mf.id = ?
+	`, fileID).Scan(&filterPath, &fileHash, &title, &runtimeMS)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "media file not found")
+		return
+	}
+	var m filter.Manifest
+	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid manifest JSON")
+		return
+	}
+	if m.Media.Title == "" {
+		m.Media.Title = title
+	}
+	if m.Media.RuntimeMS == 0 {
+		m.Media.RuntimeMS = runtimeMS
+	}
+	if m.Media.FileHash == "" {
+		m.Media.FileHash = fileHash
+	}
+	m.Status = "edited"
+	if err := filter.WriteManifest(filterPath, &m); err != nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("failed to save manifest: %v", err))
+		return
+	}
+	_, _ = s.db.ExecContext(r.Context(),
+		`UPDATE media_files SET filter_status = 'present', filter_updated_at = ? WHERE id = ?`,
+		time.Now().UTC().Format(time.RFC3339), fileID,
+	)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "present", "manifest": m})
+}
+
+func (s *Server) handleGenerateManifest(w http.ResponseWriter, r *http.Request) {
+	fileID := chi.URLParam(r, "fileId")
+	jobID, err := s.jobs.Enqueue(r.Context(), fileID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"job_id": jobID, "status": "queued"})
+}
+
+func (s *Server) handleExportManifest(w http.ResponseWriter, r *http.Request) {
+	fileID := chi.URLParam(r, "fileId")
+	var filterPath string
+	if err := s.db.QueryRowContext(r.Context(), `SELECT filter_json_path FROM media_files WHERE id = ?`, fileID).Scan(&filterPath); err != nil {
+		writeErr(w, http.StatusNotFound, "media file not found")
+		return
+	}
+	data, err := os.ReadFile(filterPath)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "manifest file missing")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(filterPath)))
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleImportManifest(w http.ResponseWriter, r *http.Request) {
+	s.handleSaveManifest(w, r)
+}
+
+func (s *Server) handleListWordlists(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.QueryContext(r.Context(), `SELECT id, term, category, enabled FROM wordlists ORDER BY term ASC`)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "database error")
+		return
+	}
+	defer rows.Close()
+	type row struct {
+		ID       string `json:"id"`
+		Term     string `json:"term"`
+		Category string `json:"category"`
+		Enabled  bool   `json:"enabled"`
+	}
+	out := []row{}
+	for rows.Next() {
+		var item row
+		var en int
+		if err := rows.Scan(&item.ID, &item.Term, &item.Category, &en); err == nil {
+			item.Enabled = en == 1
+			out = append(out, item)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"terms": out})
+}
+
+func (s *Server) handleAddWordlist(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Term     string `json:"term"`
+		Category string `json:"category"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	req.Term = strings.TrimSpace(req.Term)
+	if req.Term == "" {
+		writeErr(w, http.StatusBadRequest, "term required")
+		return
+	}
+	if req.Category == "" {
+		req.Category = "profanity_blasphemy"
+	}
+	id := uuid.NewString()
+	_, err := s.db.ExecContext(r.Context(), `INSERT INTO wordlists (id, term, category, enabled) VALUES (?, ?, ?, 1)`, id, req.Term, req.Category)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to save term")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "term": req.Term, "category": req.Category, "enabled": true})
+}
+
+func (s *Server) handleDeleteWordlist(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM wordlists WHERE id = ?`, id)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT j.id, j.type, COALESCE(j.media_file_id, ''), j.status, j.progress_pct, j.error_msg, j.updated_at, COALESCE(mi.title, '')
+		FROM jobs j
+		LEFT JOIN media_files mf ON mf.id = j.media_file_id
+		LEFT JOIN media_items mi ON mi.id = mf.media_item_id
+		ORDER BY j.created_at DESC
+		LIMIT 50
+	`)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "database error")
+		return
+	}
+	defer rows.Close()
+	type jobRow struct {
+		ID          string `json:"id"`
+		Type        string `json:"type"`
+		MediaFileID string `json:"media_file_id"`
+		Title       string `json:"title"`
+		Status      string `json:"status"`
+		ProgressPct int    `json:"progress_pct"`
+		ErrorMsg    string `json:"error_msg"`
+		UpdatedAt   string `json:"updated_at"`
+	}
+	out := []jobRow{}
+	for rows.Next() {
+		var jr jobRow
+		if err := rows.Scan(&jr.ID, &jr.Type, &jr.MediaFileID, &jr.Status, &jr.ProgressPct, &jr.ErrorMsg, &jr.UpdatedAt, &jr.Title); err == nil {
+			out = append(out, jr)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
+}
+
+// --- Torrent Endpoints & Live SSE ---
+
+func (s *Server) handleListTorrents(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"available":      s.torrents.Available(),
+		"seeding_policy": s.torrents.SeedingPolicy(),
+		"torrents":       s.torrents.ListSnapshots(),
+	})
+}
+
+func (s *Server) handleTorrentEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	send := func() {
+		payload, _ := json.Marshal(map[string]any{
+			"seeding_policy": s.torrents.SeedingPolicy(),
+			"torrents":       s.torrents.ListSnapshots(),
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+		flusher.Flush()
+	}
+
+	send()
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			send()
+		}
+	}
+}
+
+func (s *Server) handleAddMagnet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Magnet string `json:"magnet"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !strings.HasPrefix(strings.TrimSpace(req.Magnet), "magnet:?") {
+		writeErr(w, http.StatusBadRequest, "valid magnet:? URI required")
+		return
+	}
+	snap, err := s.torrents.AddMagnet(r.Context(), strings.TrimSpace(req.Magnet))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"torrent": snap})
+}
+
+func (s *Server) handleUploadTorrent(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(12 << 20); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid multipart upload")
+		return
+	}
+	f, _, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "missing .torrent file")
+		return
+	}
+	defer f.Close()
+	snap, err := s.torrents.AddTorrentFile(r.Context(), f)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"torrent": snap})
+}
+
+func (s *Server) handlePauseTorrent(w http.ResponseWriter, r *http.Request) {
+	if err := s.torrents.Pause(chi.URLParam(r, "hash")); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "paused"})
+}
+
+func (s *Server) handleResumeTorrent(w http.ResponseWriter, r *http.Request) {
+	if err := s.torrents.Resume(chi.URLParam(r, "hash")); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "resumed"})
+}
+
+func (s *Server) handleRemoveTorrent(w http.ResponseWriter, r *http.Request) {
+	del := r.URL.Query().Get("delete_files") == "1"
+	if err := s.torrents.Remove(chi.URLParam(r, "hash"), del); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
+// --- Streaming Endpoints ---
+
 func (s *Server) handleStartStream(w http.ResponseWriter, r *http.Request) {
 	fileID := chi.URLParam(r, "fileId")
 	var req struct {
@@ -802,7 +1301,6 @@ func (s *Server) handleStartStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "media file not found")
 		return
 	}
-
 	if _, err := os.Stat(filePath); err != nil {
 		writeErr(w, http.StatusNotFound, "video file missing on disk")
 		return
@@ -837,7 +1335,6 @@ func (s *Server) handleStartStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("failed to start FFmpeg HLS stream: %v", err))
 		return
 	}
-
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mode":             decision.Mode,
 		"reason":           decision.Reason,
@@ -879,13 +1376,11 @@ func (s *Server) handleHLSFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "stream session expired")
 		return
 	}
-
 	target := filepath.Join(sess.Dir, filename)
 	if !strings.HasPrefix(target, sess.Dir+string(filepath.Separator)) {
 		writeErr(w, http.StatusForbidden, "invalid path")
 		return
 	}
-
 	switch strings.ToLower(filepath.Ext(filename)) {
 	case ".m3u8":
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
@@ -909,7 +1404,6 @@ func (s *Server) handleSubtitleVTT(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid track index")
 		return
 	}
-
 	var filePath, subJSON string
 	if err := s.db.QueryRowContext(r.Context(), `SELECT file_path, subtitle_tracks_json FROM media_files WHERE id = ?`, fileID).Scan(&filePath, &subJSON); err != nil {
 		writeErr(w, http.StatusNotFound, "media file not found")
@@ -929,7 +1423,6 @@ func (s *Server) handleSubtitleVTT(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "subtitle track not found")
 		return
 	}
-
 	input := filePath
 	if found.External && found.Path != "" {
 		input = found.Path
@@ -947,7 +1440,6 @@ func (s *Server) issueSessionAndDevice(w http.ResponseWriter, r *http.Request, u
 	if err := s.issueSessionOnly(w, r, userID); err != nil {
 		return err
 	}
-
 	var devRaw string
 	if c, err := r.Cookie(deviceCookieName); err == nil && c.Value != "" {
 		devRaw = c.Value
@@ -987,7 +1479,6 @@ func (s *Server) issueSessionAndDevice(w http.ResponseWriter, r *http.Request, u
 			)
 		}
 	}
-
 	http.SetCookie(w, &http.Cookie{
 		Name:     deviceCookieName,
 		Value:    devRaw,

@@ -54,6 +54,23 @@ CREATE TABLE IF NOT EXISTS users (
 	created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS user_filter_rules (
+	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	category TEXT NOT NULL,
+	action TEXT NOT NULL CHECK(action IN ('allow', 'mute', 'blackout', 'blackout_mute', 'skip')) DEFAULT 'allow',
+	updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+	PRIMARY KEY (user_id, category)
+);
+
+CREATE TABLE IF NOT EXISTS wordlists (
+	id TEXT PRIMARY KEY,
+	term TEXT NOT NULL,
+	category TEXT NOT NULL DEFAULT 'profanity_blasphemy',
+	is_regex INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
 	id TEXT PRIMARY KEY,
 	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -91,6 +108,18 @@ CREATE TABLE IF NOT EXISTS media_items (
 	episode_num INTEGER,
 	runtime_ms INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS tmdb_metadata (
+	media_item_id TEXT PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
+	tmdb_id INTEGER NOT NULL,
+	overview TEXT NOT NULL DEFAULT '',
+	poster_file TEXT NOT NULL DEFAULT '',
+	backdrop_file TEXT NOT NULL DEFAULT '',
+	genres_json TEXT NOT NULL DEFAULT '[]',
+	release_date TEXT NOT NULL DEFAULT '',
+	rating REAL NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS media_files (
@@ -132,13 +161,36 @@ CREATE TABLE IF NOT EXISTS jobs (
 	updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS torrents (
+	id TEXT PRIMARY KEY,
+	info_hash TEXT NOT NULL UNIQUE,
+	name TEXT NOT NULL DEFAULT '',
+	magnet_uri TEXT NOT NULL DEFAULT '',
+	save_path TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'fetching_metadata',
+	progress_pct REAL NOT NULL DEFAULT 0,
+	downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+	total_bytes INTEGER NOT NULL DEFAULT 0,
+	uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+	download_bps INTEGER NOT NULL DEFAULT 0,
+	upload_bps INTEGER NOT NULL DEFAULT 0,
+	seeding_stopped INTEGER NOT NULL DEFAULT 0,
+	filter_enqueued INTEGER NOT NULL DEFAULT 0,
+	paused INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL DEFAULT (datetime('now')),
+	updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_media_items_library ON media_items(library_id);
 CREATE INDEX IF NOT EXISTS idx_media_files_item ON media_files(media_item_id);
 CREATE INDEX IF NOT EXISTS idx_media_files_folder ON media_files(folder_path);
 CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
 CREATE INDEX IF NOT EXISTS idx_trusted_devices_token ON trusted_devices(device_token_hash);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 
 INSERT OR IGNORE INTO app_settings (key, value) VALUES ('torrent_seeding_policy', 'until_complete');
+INSERT OR IGNORE INTO app_settings (key, value) VALUES ('tmdb_api_key', '');
+INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ai_worker_url', '');
 `
 	if _, err := conn.Exec(schema); err != nil {
 		return err

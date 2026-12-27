@@ -17,14 +17,17 @@ import (
 	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/auth"
 	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/config"
 	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/db"
+	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/filter"
 	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/stream"
+	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/tmdb"
+	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/torrent"
 	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/web"
 )
 
 func main() {
 	cfg := config.Load()
 
-	for _, dir := range []string{cfg.ConfigDir, cfg.MediaRoot, cfg.DownloadsDir} {
+	for _, dir := range []string{cfg.ConfigDir, cfg.ImagesDir, cfg.MediaRoot, cfg.DownloadsDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			log.Printf("warning: could not create dir %s: %v", dir, err)
 		}
@@ -46,12 +49,20 @@ func main() {
 	}
 	defer streams.CloseAll()
 
-	srv := api.NewServer(cfg, conn, streams, web.SPAHandler())
+	jobs := filter.NewJobRunner(conn, cfg.AIWorkerURL)
+	defer jobs.Stop()
+
+	tmdbClient := tmdb.NewClient(cfg.ImagesDir)
+
+	torrents := torrent.NewManager(conn, cfg.DownloadsDir, cfg.FFprobeBin, jobs)
+	defer torrents.Close()
+
+	srv := api.NewServer(cfg, conn, streams, jobs, tmdbClient, torrents, web.SPAHandler())
 	httpServer := &http.Server{
 		Addr:         ":" + cfg.Port,
 		Handler:      srv.Router(),
 		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 0, // Allow long-running streaming/range responses
+		WriteTimeout: 0, // Allow long-running streaming/SSE/range responses
 		IdleTimeout:  120 * time.Second,
 	}
 
@@ -72,8 +83,6 @@ func main() {
 	_ = httpServer.Shutdown(ctx)
 }
 
-// seedEnvAdmin creates the initial admin user if CD_ADMIN_USER and CD_ADMIN_PASSWORD
-// are set and no users exist yet in SQLite.
 func seedEnvAdmin(conn *sql.DB, cfg config.Config) error {
 	if cfg.AdminUser == "" || cfg.AdminPassword == "" {
 		return nil

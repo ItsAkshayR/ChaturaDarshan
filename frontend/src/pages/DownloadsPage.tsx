@@ -1,0 +1,246 @@
+import { ChangeEvent, FormEvent, useEffect, useState } from 'react';
+import { Download, Upload, Pause, Play, Trash2, Link2, Sparkles } from 'lucide-react';
+import { api, formatBytes, JobRow, TorrentSnapshot } from '../lib/api';
+
+const STATUS_LABELS: Record<string, { label: string; color: string }> = {
+  fetching_metadata: { label: 'Fetching Metadata', color: 'bg-zinc-700 text-zinc-200' },
+  downloading: { label: 'Downloading', color: 'bg-indigo-500/20 text-indigo-300' },
+  seeding: { label: 'Seeding', color: 'bg-emerald-500/20 text-emerald-300' },
+  complete: { label: 'Complete', color: 'bg-emerald-500/20 text-emerald-300' },
+  complete_seeding_stopped: { label: 'Complete — Seeding Off', color: 'bg-emerald-500/20 text-emerald-300' },
+  paused: { label: 'Paused', color: 'bg-amber-500/20 text-amber-300' },
+};
+
+export function DownloadsPage() {
+  const [torrents, setTorrents] = useState<TorrentSnapshot[]>([]);
+  const [jobs, setJobs] = useState<JobRow[]>([]);
+  const [seedingPolicy, setSeedingPolicy] = useState('until_complete');
+  const [magnet, setMagnet] = useState('');
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    const loadJobs = () => {
+      api.listJobs().then((r) => setJobs(r.jobs)).catch(() => {});
+    };
+    loadJobs();
+    const jobTimer = setInterval(loadJobs, 3000);
+
+    // Real-time SSE updates every 1s
+    const es = new EventSource('/api/torrents/events', { withCredentials: true });
+    es.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data) as { seeding_policy: string; torrents: TorrentSnapshot[] };
+        setTorrents(data.torrents || []);
+        setSeedingPolicy(data.seeding_policy || 'until_complete');
+      } catch {
+        // ignore malformed heartbeat
+      }
+    };
+    es.onerror = () => {
+      api.listTorrents().then((r) => {
+        setTorrents(r.torrents);
+        setSeedingPolicy(r.seeding_policy);
+      }).catch(() => {});
+    };
+
+    return () => {
+      clearInterval(jobTimer);
+      es.close();
+    };
+  }, []);
+
+  const flash = (msg: string) => {
+    setError('');
+    setMessage(msg);
+    setTimeout(() => setMessage(''), 3500);
+  };
+
+  const onAddMagnet = async (e: FormEvent) => {
+    e.preventDefault();
+    setError('');
+    try {
+      await api.addMagnet(magnet);
+      setMagnet('');
+      flash('Magnet added. Filter .json will generate automatically after download hits 100%.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add magnet');
+    }
+  };
+
+  const onUploadTorrent = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError('');
+    try {
+      await api.uploadTorrent(file);
+      flash('Torrent file added. Filter .json will generate automatically after download hits 100%.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to upload .torrent');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Downloads Dashboard</h1>
+          <p className="text-sm text-zinc-500 dark:text-zinc-400">
+            Live download speed, percentage, seeding stats, and AI filter analysis queue.
+          </p>
+        </div>
+        <span className="rounded-full border border-zinc-300 bg-zinc-100 px-3 py-1 text-xs font-medium text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">
+          Seeding Policy: <strong className="uppercase text-indigo-400">{seedingPolicy.replace('_', ' ')}</strong>
+        </span>
+      </div>
+
+      {message && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-400">
+          {message}
+        </div>
+      )}
+      {error && (
+        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-sm text-red-400">
+          {error}
+        </div>
+      )}
+
+      {/* Add Magnet / Upload .torrent */}
+      <section className="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900/60 space-y-3">
+        <form onSubmit={onAddMagnet} className="flex flex-col gap-3 sm:flex-row">
+          <div className="relative flex-1">
+            <Link2 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+            <input
+              type="text"
+              required
+              value={magnet}
+              onChange={(e) => setMagnet(e.target.value)}
+              placeholder="Paste magnet:?xt=urn:btih:... link"
+              className="w-full rounded-lg border border-zinc-300 bg-zinc-50 py-2 pl-9 pr-3 text-sm focus:border-indigo-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950"
+            />
+          </div>
+          <button
+            type="submit"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500"
+          >
+            <Download className="h-4 w-4" />
+            Add Magnet
+          </button>
+          <label className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-zinc-300 bg-zinc-100 px-4 py-2 text-sm font-medium hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-950 dark:hover:bg-zinc-800">
+            <Upload className="h-4 w-4" />
+            Upload .torrent
+            <input type="file" accept=".torrent" onChange={onUploadTorrent} className="hidden" />
+          </label>
+        </form>
+        <p className="text-xs text-zinc-500">
+          AI scene filter generation is held until a torrent reaches 100% completion. Change seeding behavior anytime in Settings.
+        </p>
+      </section>
+
+      {/* Active Torrents */}
+      <section className="space-y-3">
+        <h2 className="text-sm font-semibold">Torrents ({torrents.length})</h2>
+        {torrents.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-zinc-300 p-10 text-center text-sm text-zinc-500 dark:border-zinc-800">
+            No active torrents. Paste a magnet link or upload a <code>.torrent</code> file above.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {torrents.map((t) => {
+              const badge = STATUS_LABELS[t.status] || { label: t.status, color: 'bg-zinc-700 text-zinc-200' };
+              return (
+                <div
+                  key={t.info_hash}
+                  className="rounded-xl border border-zinc-200 bg-white p-4 shadow-sm dark:border-zinc-800 dark:bg-zinc-900/70 space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="truncate text-sm font-semibold">{t.name}</h3>
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${badge.color}`}>
+                          {badge.label}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                        {formatBytes(t.downloaded_bytes)} / {formatBytes(t.total_bytes)} ({t.progress_pct.toFixed(1)}%)
+                        {' • '}DL: {formatBytes(t.download_bps)}/s
+                        {' • '}Seed: {formatBytes(t.upload_bps)}/s ({formatBytes(t.uploaded_bytes)} seeded)
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {t.paused ? (
+                        <button
+                          onClick={() => void api.resumeTorrent(t.info_hash)}
+                          title="Resume"
+                          className="rounded-lg border border-zinc-300 p-1.5 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                        >
+                          <Play className="h-4 w-4 text-emerald-400" />
+                        </button>
+                      ) : (
+                        <button
+                          onClick={() => void api.pauseTorrent(t.info_hash)}
+                          title="Pause"
+                          className="rounded-lg border border-zinc-300 p-1.5 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                        >
+                          <Pause className="h-4 w-4 text-amber-400" />
+                        </button>
+                      )}
+                      <button
+                        onClick={() => void api.removeTorrent(t.info_hash, false)}
+                        title="Remove torrent"
+                        className="rounded-lg border border-zinc-300 p-1.5 hover:bg-red-500/10 dark:border-zinc-700"
+                      >
+                        <Trash2 className="h-4 w-4 text-red-400" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
+                    <div
+                      className="h-full rounded-full bg-indigo-500 transition-all duration-500"
+                      style={{ width: `${Math.min(100, Math.max(0, t.progress_pct))}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* AI Filter Generation Queue */}
+      <section className="space-y-3">
+        <h2 className="flex items-center gap-2 text-sm font-semibold">
+          <Sparkles className="h-4 w-4 text-indigo-400" />
+          Filter Analysis Jobs ({jobs.length})
+        </h2>
+        <div className="divide-y divide-zinc-200 rounded-xl border border-zinc-200 bg-white dark:divide-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/60">
+          {jobs.length === 0 ? (
+            <div className="p-4 text-xs text-zinc-500">No filter analysis jobs queued yet.</div>
+          ) : (
+            jobs.map((j) => (
+              <div key={j.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs">
+                <span className="font-medium">{j.title || j.media_file_id}</span>
+                <div className="flex items-center gap-3">
+                  <span className="text-zinc-500">{j.progress_pct}%</span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 uppercase ${
+                      j.status === 'completed'
+                        ? 'bg-emerald-500/15 text-emerald-400'
+                        : j.status === 'failed'
+                        ? 'bg-red-500/15 text-red-400'
+                        : 'bg-indigo-500/15 text-indigo-400'
+                    }`}
+                  >
+                    {j.status}
+                  </span>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

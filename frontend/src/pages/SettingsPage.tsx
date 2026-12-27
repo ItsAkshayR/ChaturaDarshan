@@ -1,16 +1,23 @@
 import { FormEvent, useEffect, useState } from 'react';
-import { FolderPlus, Trash2, RefreshCw, KeyRound, Users, HardDrive, Server } from 'lucide-react';
-import { api, AuthUser, Library } from '../lib/api';
+import { FolderPlus, Trash2, RefreshCw, KeyRound, Users, HardDrive, Server, Shield, Sparkles } from 'lucide-react';
+import { ACTION_LABELS, api, AuthUser, FILTER_CATEGORIES, FilterAction, Library } from '../lib/api';
 import { useAuthStore } from '../store/auth';
+
+const ACTIONS: FilterAction[] = ['allow', 'mute', 'blackout', 'blackout_mute', 'skip'];
 
 export function SettingsPage() {
   const { user, refresh } = useAuthStore();
   const isAdmin = user?.role === 'admin';
 
-  const [health, setHealth] = useState<{ ffmpeg_available: boolean; ffprobe_available: boolean; media_root: string } | null>(null);
+  const [health, setHealth] = useState<{ ffmpeg_available: boolean; ffprobe_available: boolean; torrent_available: boolean; media_root: string } | null>(null);
   const [seedingPolicy, setSeedingPolicy] = useState('until_complete');
+  const [tmdbKey, setTmdbKey] = useState('');
+  const [aiWorkerURL, setAiWorkerURL] = useState('');
+  const [rules, setRules] = useState<Record<string, FilterAction>>({});
   const [libraries, setLibraries] = useState<Library[]>([]);
   const [users, setUsers] = useState<AuthUser[]>([]);
+  const [wordlists, setWordlists] = useState<{ id: string; term: string }[]>([]);
+  const [newTerm, setNewTerm] = useState('');
 
   const [newPin, setNewPin] = useState('');
   const [libName, setLibName] = useState('');
@@ -27,10 +34,20 @@ export function SettingsPage() {
 
   const loadAll = async () => {
     try {
-      const [h, s, libs] = await Promise.all([api.health(), api.getSettings(), api.listLibraries()]);
+      const [h, s, libs, fp, wl] = await Promise.all([
+        api.health(),
+        api.getSettings(),
+        api.listLibraries(),
+        api.getFilterPrefs(),
+        api.listWordlists(),
+      ]);
       setHealth(h);
       setSeedingPolicy(s.settings.torrent_seeding_policy || 'until_complete');
+      setTmdbKey(s.settings.tmdb_api_key || '');
+      setAiWorkerURL(s.settings.ai_worker_url || '');
       setLibraries(libs.libraries);
+      setRules(fp.rules || {});
+      setWordlists(wl.terms || []);
       if (isAdmin) {
         const u = await api.listUsers();
         setUsers(u.users);
@@ -62,6 +79,15 @@ export function SettingsPage() {
     }
   };
 
+  const onSaveFilterRules = async () => {
+    try {
+      await api.saveFilterPrefs(rules);
+      flash('Scene filter preferences saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save filter preferences');
+    }
+  };
+
   const onUpdateSeeding = async (value: string) => {
     setSeedingPolicy(value);
     if (!isAdmin) return;
@@ -70,6 +96,16 @@ export function SettingsPage() {
       flash('Torrent seeding policy saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update seeding policy');
+    }
+  };
+
+  const onSaveIntegrations = async (e: FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.updateSettings({ tmdb_api_key: tmdbKey, ai_worker_url: aiWorkerURL });
+      flash('TMDB & Local AI worker settings saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save integrations');
     }
   };
 
@@ -100,7 +136,7 @@ export function SettingsPage() {
     try {
       await api.deleteLibrary(id);
       await loadAll();
-      flash('Library removed (media files on disk were kept).');
+      flash('Library removed.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete library');
     }
@@ -120,54 +156,100 @@ export function SettingsPage() {
     }
   };
 
+  const onAddTerm = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!newTerm.trim()) return;
+    await api.addWordlist(newTerm.trim());
+    setNewTerm('');
+    await loadAll();
+  };
+
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-white">Settings</h1>
-        <p className="text-sm text-zinc-400">Manage libraries, torrent seeding policy, PIN relogin, and users.</p>
+        <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
+        <p className="text-sm text-zinc-500 dark:text-zinc-400">
+          Manage your scene filters, torrent seeding policy, libraries, Local AI worker, TMDB, PIN, and users.
+        </p>
       </div>
 
       {message && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-300">
-          {message}
-        </div>
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-400">{message}</div>
       )}
       {error && (
-        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-sm text-red-300">
-          {error}
-        </div>
+        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-sm text-red-400">{error}</div>
       )}
 
       {/* System Status */}
       {health && (
-        <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
-          <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-white">
+        <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
+          <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold">
             <Server className="h-4 w-4 text-indigo-400" />
             Server Status
           </h2>
-          <div className="flex flex-wrap gap-3 text-xs">
-            <span className={`rounded-full px-3 py-1 ${health.ffmpeg_available ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}`}>
-              FFmpeg: {health.ffmpeg_available ? 'Available' : 'Not Found (Remux/Transcode disabled)'}
+          <div className="flex flex-wrap gap-2 text-xs">
+            <span className={`rounded-full px-3 py-1 ${health.ffmpeg_available ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'}`}>
+              FFmpeg: {health.ffmpeg_available ? 'Available' : 'Not Found'}
             </span>
-            <span className={`rounded-full px-3 py-1 ${health.ffprobe_available ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}`}>
+            <span className={`rounded-full px-3 py-1 ${health.ffprobe_available ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'}`}>
               FFprobe: {health.ffprobe_available ? 'Available' : 'Not Found'}
             </span>
-            <span className="rounded-full bg-zinc-800 px-3 py-1 text-zinc-300">
+            <span className={`rounded-full px-3 py-1 ${health.torrent_available ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'}`}>
+              Torrent Engine: {health.torrent_available ? 'Active' : 'Unavailable'}
+            </span>
+            <span className="rounded-full bg-zinc-200 px-3 py-1 dark:bg-zinc-800">
               Media Root: {health.media_root}
             </span>
           </div>
         </section>
       )}
 
+      {/* Personal Scene Filter Rules */}
+      <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60 space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <Shield className="h-4 w-4 text-indigo-400" />
+            My Scene Filter Preferences
+          </h2>
+          <button
+            onClick={() => void onSaveFilterRules()}
+            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+          >
+            Save Filters
+          </button>
+        </div>
+        <div className="space-y-2.5">
+          {FILTER_CATEGORIES.map((cat) => (
+            <div key={cat.id} className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-zinc-200 pb-2.5 last:border-0 dark:border-zinc-800">
+              <span className="text-xs font-medium">{cat.label}</span>
+              <div className="flex flex-wrap gap-1">
+                {ACTIONS.map((a) => (
+                  <button
+                    key={a}
+                    type="button"
+                    onClick={() => setRules((prev) => ({ ...prev, [cat.id]: a }))}
+                    className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                      rules[cat.id] === a
+                        ? 'border-indigo-500 bg-indigo-600 text-white'
+                        : 'border-zinc-300 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950'
+                    }`}
+                  >
+                    {ACTION_LABELS[a]}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
       {/* Quick Relogin PIN */}
-      <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
-        <h2 className="mb-1 flex items-center gap-2 text-sm font-semibold text-white">
+      <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
+        <h2 className="mb-1 flex items-center gap-2 text-sm font-semibold">
           <KeyRound className="h-4 w-4 text-indigo-400" />
           Quick Relogin PIN
         </h2>
-        <p className="mb-4 text-xs text-zinc-400">
-          Used for fast relogin on trusted devices (such as Fire TV / Android TV) after your first password login.
-        </p>
+        <p className="mb-3 text-xs text-zinc-500">Used for fast relogin on trusted devices (e.g. Fire TV / Android TV).</p>
         <form onSubmit={onSavePIN} className="flex flex-wrap items-center gap-3">
           <input
             type="password"
@@ -177,7 +259,7 @@ export function SettingsPage() {
             value={newPin}
             onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))}
             placeholder="4–6 digit PIN"
-            className="w-48 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+            className="w-48 rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
           />
           <button
             type="submit"
@@ -190,19 +272,19 @@ export function SettingsPage() {
       </section>
 
       {/* Torrent Seeding Policy */}
-      <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
-        <h2 className="mb-1 flex items-center gap-2 text-sm font-semibold text-white">
+      <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60">
+        <h2 className="mb-1 flex items-center gap-2 text-sm font-semibold">
           <HardDrive className="h-4 w-4 text-indigo-400" />
           Torrent Seeding Policy
         </h2>
-        <p className="mb-4 text-xs text-zinc-400">
-          Controls whether torrents seed while downloading or after reaching 100%. Local AI filter jobs always wait until download completes.
+        <p className="mb-4 text-xs text-zinc-500">
+          AI filter generation never runs until a torrent reaches 100%.
         </p>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           {[
-            { id: 'off', label: 'Off', desc: 'Never upload or seed pieces.' },
-            { id: 'until_complete', label: 'Seed Until Complete', desc: 'Seed while downloading; stop automatically at 100%.' },
-            { id: 'always', label: 'Keep Seeding', desc: 'Continue seeding after download completes.' },
+            { id: 'off', label: 'Off', desc: 'Disable uploading/seeding completely.' },
+            { id: 'until_complete', label: 'Seed Until Complete', desc: 'Stop seeding automatically at 100%.' },
+            { id: 'always', label: 'Keep Seeding', desc: 'Continue seeding after completion.' },
           ].map((opt) => (
             <button
               key={opt.id}
@@ -211,172 +293,137 @@ export function SettingsPage() {
               onClick={() => void onUpdateSeeding(opt.id)}
               className={`rounded-xl border p-3.5 text-left transition ${
                 seedingPolicy === opt.id
-                  ? 'border-indigo-500 bg-indigo-600/15 text-white'
-                  : 'border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700'
+                  ? 'border-indigo-500 bg-indigo-600/15'
+                  : 'border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950'
               } ${!isAdmin ? 'cursor-not-allowed opacity-70' : ''}`}
             >
               <div className="text-sm font-medium">{opt.label}</div>
-              <div className="mt-1 text-xs text-zinc-400">{opt.desc}</div>
+              <div className="mt-1 text-xs text-zinc-500">{opt.desc}</div>
             </button>
           ))}
         </div>
       </section>
 
-      {/* Admin Libraries */}
+      {/* Admin: Integrations, Wordlist, Libraries, Users */}
       {isAdmin && (
-        <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-5">
-          <div>
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
-              <FolderPlus className="h-4 w-4 text-indigo-400" />
-              Media Libraries &amp; Folder Parity
+        <>
+          <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60 space-y-4">
+            <h2 className="flex items-center gap-2 text-sm font-semibold">
+              <Sparkles className="h-4 w-4 text-indigo-400" />
+              Local AI Worker &amp; TMDB
             </h2>
-            <p className="mt-0.5 text-xs text-zinc-400">
-              Each folder must contain a matching <code>&lt;video&gt;.filter.json</code> for every video file inside it.
-            </p>
-          </div>
-
-          <form onSubmit={onAddLibrary} className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-            <input
-              type="text"
-              required
-              value={libName}
-              onChange={(e) => setLibName(e.target.value)}
-              placeholder="Library Name (e.g. Movies)"
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
-            />
-            <input
-              type="text"
-              required
-              value={libPath}
-              onChange={(e) => setLibPath(e.target.value)}
-              placeholder={health?.media_root || '/media/Movies'}
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none sm:col-span-2"
-            />
-            <div className="flex gap-2">
-              <select
-                value={libType}
-                onChange={(e) => setLibType(e.target.value as 'movie' | 'tv')}
-                className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
-              >
-                <option value="movie">Movies</option>
-                <option value="tv">TV</option>
-              </select>
-              <button
-                type="submit"
-                className="flex-1 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-500"
-              >
-                Add
+            <form onSubmit={onSaveIntegrations} className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <input
+                type="text"
+                value={aiWorkerURL}
+                onChange={(e) => setAiWorkerURL(e.target.value)}
+                placeholder="AI Worker URL (e.g. http://ai-worker:8000)"
+                className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+              />
+              <input
+                type="password"
+                value={tmdbKey}
+                onChange={(e) => setTmdbKey(e.target.value)}
+                placeholder="TMDB v3 API Key (optional)"
+                className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+              />
+              <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500">
+                Save Integrations
               </button>
-            </div>
-          </form>
+            </form>
 
-          <div className="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-950/60">
-            {libraries.length === 0 ? (
-              <div className="p-4 text-xs text-zinc-500">No libraries added yet.</div>
-            ) : (
-              libraries.map((lib) => (
-                <div key={lib.id} className="flex flex-wrap items-center justify-between gap-3 p-3.5 text-sm">
-                  <div>
-                    <div className="font-medium text-white">
-                      {lib.name}{' '}
-                      <span className="ml-1 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase text-zinc-400">
-                        {lib.type}
-                      </span>
-                    </div>
-                    <div className="text-xs text-zinc-500">{lib.path}</div>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className={`text-xs ${lib.missing_count === 0 && lib.video_count > 0 ? 'text-emerald-400' : 'text-amber-400'}`}>
-                      {lib.manifest_count}/{lib.video_count} .filter.json
-                    </span>
-                    <button
-                      onClick={() => void onScan(lib.id)}
-                      className="rounded-lg border border-zinc-700 bg-zinc-900 p-1.5 text-zinc-300 hover:text-white"
-                      title="Rescan"
-                    >
-                      <RefreshCw className="h-4 w-4" />
-                    </button>
-                    <button
-                      onClick={() => void onDeleteLib(lib.id)}
-                      className="rounded-lg border border-zinc-700 bg-zinc-900 p-1.5 text-red-400 hover:bg-red-500/10"
-                      title="Remove library"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-      )}
-
-      {/* Admin Users */}
-      {isAdmin && (
-        <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-5">
-          <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
-            <Users className="h-4 w-4 text-indigo-400" />
-            Users
-          </h2>
-
-          <form onSubmit={onCreateUser} className="grid grid-cols-1 gap-3 sm:grid-cols-5">
-            <input
-              type="text"
-              required
-              minLength={3}
-              value={newUsername}
-              onChange={(e) => setNewUsername(e.target.value)}
-              placeholder="Username"
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
-            />
-            <input
-              type="password"
-              required
-              minLength={6}
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="Password"
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
-            />
-            <input
-              type="password"
-              inputMode="numeric"
-              maxLength={6}
-              value={newUserPin}
-              onChange={(e) => setNewUserPin(e.target.value.replace(/\D/g, ''))}
-              placeholder="PIN (optional)"
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
-            />
-            <select
-              value={newRole}
-              onChange={(e) => setNewRole(e.target.value as 'user' | 'admin')}
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
-            >
-              <option value="user">User</option>
-              <option value="admin">Admin</option>
-            </select>
-            <button
-              type="submit"
-              className="rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-500"
-            >
-              Add User
-            </button>
-          </form>
-
-          <div className="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-950/60">
-            {users.map((u) => (
-              <div key={u.id} className="flex items-center justify-between px-4 py-2.5 text-sm">
-                <span className="font-medium text-white">{u.username}</span>
-                <div className="flex items-center gap-2 text-xs">
-                  <span className="rounded bg-zinc-800 px-2 py-0.5 uppercase text-zinc-300">{u.role}</span>
-                  <span className={u.has_pin ? 'text-emerald-400' : 'text-zinc-500'}>
-                    {u.has_pin ? 'PIN set' : 'No PIN'}
+            <div className="pt-2 space-y-2">
+              <div className="text-xs font-medium text-zinc-500">Subtitle Profanity / Blasphemy Wordlist</div>
+              <form onSubmit={onAddTerm} className="flex gap-2">
+                <input
+                  type="text"
+                  value={newTerm}
+                  onChange={(e) => setNewTerm(e.target.value)}
+                  placeholder="Add word or phrase…"
+                  className="flex-1 rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                />
+                <button type="submit" className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-700">
+                  Add Term
+                </button>
+              </form>
+              <div className="flex flex-wrap gap-1.5">
+                {wordlists.map((w) => (
+                  <span key={w.id} className="inline-flex items-center gap-1 rounded-full bg-zinc-200 px-2.5 py-0.5 text-xs dark:bg-zinc-800">
+                    {w.term}
+                    <button onClick={() => void api.deleteWordlist(w.id).then(loadAll)} className="text-red-400">×</button>
                   </span>
-                </div>
+                ))}
               </div>
-            ))}
-          </div>
-        </section>
+            </div>
+          </section>
+
+          <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60 space-y-4">
+            <h2 className="flex items-center gap-2 text-sm font-semibold">
+              <FolderPlus className="h-4 w-4 text-indigo-400" />
+              Media Libraries &amp; 1:1 Folder Parity
+            </h2>
+            <form onSubmit={onAddLibrary} className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+              <input type="text" required value={libName} onChange={(e) => setLibName(e.target.value)} placeholder="Library Name" className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950" />
+              <input type="text" required value={libPath} onChange={(e) => setLibPath(e.target.value)} placeholder={health?.media_root || '/media/Movies'} className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950 sm:col-span-2" />
+              <div className="flex gap-2">
+                <select value={libType} onChange={(e) => setLibType(e.target.value as 'movie' | 'tv')} className="rounded-lg border border-zinc-300 bg-zinc-50 px-2.5 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950">
+                  <option value="movie">Movies</option>
+                  <option value="tv">TV</option>
+                </select>
+                <button type="submit" className="flex-1 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-500">Add</button>
+              </div>
+            </form>
+            <div className="divide-y divide-zinc-200 rounded-lg border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+              {libraries.length === 0 ? (
+                <div className="p-4 text-xs text-zinc-500">No libraries added yet.</div>
+              ) : (
+                libraries.map((lib) => (
+                  <div key={lib.id} className="flex flex-wrap items-center justify-between gap-3 p-3.5 text-sm">
+                    <div>
+                      <div className="font-medium">{lib.name}</div>
+                      <div className="text-xs text-zinc-500">{lib.path}</div>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className={`text-xs ${lib.missing_count === 0 && lib.video_count > 0 ? 'text-emerald-500' : 'text-amber-500'}`}>
+                        {lib.manifest_count}/{lib.video_count} .filter.json
+                      </span>
+                      <button onClick={() => void onScan(lib.id)} className="rounded-lg border border-zinc-300 p-1.5 dark:border-zinc-700"><RefreshCw className="h-4 w-4" /></button>
+                      <button onClick={() => void onDeleteLib(lib.id)} className="rounded-lg border border-zinc-300 p-1.5 text-red-400 dark:border-zinc-700"><Trash2 className="h-4 w-4" /></button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+
+          <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60 space-y-4">
+            <h2 className="flex items-center gap-2 text-sm font-semibold">
+              <Users className="h-4 w-4 text-indigo-400" />
+              Users
+            </h2>
+            <form onSubmit={onCreateUser} className="grid grid-cols-1 gap-3 sm:grid-cols-5">
+              <input type="text" required minLength={3} value={newUsername} onChange={(e) => setNewUsername(e.target.value)} placeholder="Username" className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950" />
+              <input type="password" required minLength={6} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="Password" className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950" />
+              <input type="password" inputMode="numeric" maxLength={6} value={newUserPin} onChange={(e) => setNewUserPin(e.target.value.replace(/\D/g, ''))} placeholder="PIN (optional)" className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950" />
+              <select value={newRole} onChange={(e) => setNewRole(e.target.value as 'user' | 'admin')} className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950">
+                <option value="user">User</option>
+                <option value="admin">Admin</option>
+              </select>
+              <button type="submit" className="rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-500">Add User</button>
+            </form>
+            <div className="divide-y divide-zinc-200 rounded-lg border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+              {users.map((u) => (
+                <div key={u.id} className="flex items-center justify-between px-4 py-2.5 text-sm">
+                  <span className="font-medium">{u.username}</span>
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="rounded bg-zinc-200 px-2 py-0.5 uppercase dark:bg-zinc-800">{u.role}</span>
+                    <span className={u.has_pin ? 'text-emerald-500' : 'text-zinc-500'}>{u.has_pin ? 'PIN set' : 'No PIN'}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        </>
       )}
     </div>
   );

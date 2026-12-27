@@ -11,9 +11,13 @@ services:
       - CD_MEDIA_ROOT=/media
       - CD_DOWNLOADS_DIR=/downloads
       - CD_HW_ACCEL=auto
-      # Optional: seed initial admin account on first startup instead of using the web setup wizard
+      # Uncomment when running with --profile ai:
+      # - CD_AI_WORKER_URL=http://ai-worker:8000
+      # Optional: seed initial admin account on first startup instead of web setup wizard:
       # - CD_ADMIN_USER=admin
       # - CD_ADMIN_PASSWORD=change-me-please
+      # Optional: TMDB v3 API key for automatic posters & metadata:
+      # - CD_TMDB_API_KEY=your_tmdb_api_key
     volumes:
       - ./data/config:/config
       - ./data/media:/media
@@ -21,3 +25,26 @@ services:
     # Optional Intel/AMD VAAPI hardware acceleration on Linux hosts:
     # devices:
     #   - /dev/dri:/dev/dri
+
+  ai-worker:
+    build: ./ai-worker
+    container_name: chaturadarshan-ai
+    restart: unless-stopped
+    profiles: ["ai"]
+    environment:
+      - FLASH_DELTA_THRESHOLD=45
+      - CONFIDENCE_THRESHOLD=0.65
+      # Uncomment when running with --profile ai --profile ollama:
+      # - OLLAMA_URL=http://ollama:11434
+      # - OLLAMA_MODEL=moondream
+    volumes:
+      - ./data/media:/media
+      - ./data/downloads:/downloads
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: chaturadarshan-ollama
+    restart: unless-stopped
+    profiles: ["ollama"]
+    volumes:
+      - ./data/ollama:/root/.ollama
