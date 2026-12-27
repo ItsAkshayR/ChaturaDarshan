@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { ShieldCheck } from 'lucide-react';
 import { ACTION_LABELS, api, FILTER_CATEGORIES, FilterAction } from '../lib/api';
 import { useAuthStore } from '../store/auth';
 
@@ -34,9 +33,7 @@ export function OnboardingPage() {
     <div className="min-h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100 py-10 px-4">
       <div className="mx-auto max-w-3xl space-y-6">
         <div className="flex items-center gap-3">
-          <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-600 text-white shadow">
-            <ShieldCheck className="h-6 w-6" />
-          </span>
+          <img src="/logo.jpg" alt="ChaturaDarshan logo" className="h-12 w-12 rounded-xl object-cover shadow" />
           <div>
             <h1 className="text-2xl font-semibold">Choose Your Scene Filter Preferences</h1>
             <p className="text-sm text-zinc-500 dark:text-zinc-400">

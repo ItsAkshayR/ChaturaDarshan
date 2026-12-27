@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { Link, Outlet, useLocation } from 'react-router-dom';
-import { Film, Download, Settings, LogOut, ShieldCheck, Moon, Sun } from 'lucide-react';
+import { Film, Download, Settings, LogOut, Moon, Sun } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuthStore } from '../store/auth';
 
@@ -39,9 +39,11 @@ export function Layout() {
         <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3 sm:px-6">
           <div className="flex items-center gap-4 sm:gap-6">
             <Link to="/" className="flex items-center gap-2.5 text-lg font-semibold tracking-tight">
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm">
-                <ShieldCheck className="h-5 w-5" />
-              </span>
+              <img
+                src="/logo.jpg"
+                alt="ChaturaDarshan logo"
+                className="h-9 w-9 rounded-lg object-cover shadow-sm"
+              />
               <span className="hidden sm:inline">ChaturaDarshan</span>
             </Link>
             <nav className="flex items-center gap-1">

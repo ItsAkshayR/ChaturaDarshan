@@ -1,5 +1,4 @@
 import { FormEvent, useState } from 'react';
-import { ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuthStore } from '../store/auth';
 
@@ -29,9 +28,7 @@ export function SetupPage() {
     <div className="min-h-screen flex items-center justify-center bg-zinc-950 px-4">
       <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900/70 p-8 shadow-xl">
         <div className="mb-6 flex items-center gap-3">
-          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-white">
-            <ShieldCheck className="h-6 w-6" />
-          </span>
+          <img src="/logo.jpg" alt="ChaturaDarshan logo" className="h-11 w-11 rounded-xl object-cover shadow" />
           <div>
             <h1 className="text-xl font-semibold text-white">Welcome to ChaturaDarshan</h1>
             <p className="text-xs text-zinc-400">Create your administrator account to get started.</p>

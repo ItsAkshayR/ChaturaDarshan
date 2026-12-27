@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="frontend/public/logo.jpg" alt="ChaturaDarshan Logo" width="120" />
+</p>
+
 # ChaturaDarshan
 
 **ChaturaDarshan** is a lightweight, self-hosted media server and filtered web video player built around a customizable **Scene Filtering Engine** and **Local AI analyzer**.
@@ -107,11 +111,11 @@ Every video inside a managed media folder maps **1:1** to a sidecar manifest in 
 ```text
 data/media/
 ├── Movies/
-│   ├── Inception.2010.mkv
-│   └── Inception.2010.filter.json
+│   ├── SampleVideo.2026.mkv
+│   └── SampleVideo.2026.filter.json
 └── TV/
-    ├── Show.S01E01.mkv
-    └── Show.S01E01.filter.json
+    ├── SampleSeries.S01E01.mkv
+    └── SampleSeries.S01E01.filter.json
 ```
 
 If a `.filter.json` file is missing when you play a video, the player notifies you immediately with quick actions to **Generate Now**, **Open Timestamp Editor**, or **Play Anyway**.
