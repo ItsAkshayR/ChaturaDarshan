@@ -58,6 +58,21 @@ def get_model_status(ollama_url: str, model: str) -> str:
         return "unavailable"
 
 
+def list_ollama_models(ollama_url: str) -> list[str]:
+    """Returns model names currently available on the target Ollama server."""
+    if not ollama_url:
+        return []
+    base = ollama_url.rstrip("/")
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            tags = client.get(f"{base}/api/tags")
+            if tags.status_code != 200:
+                return []
+            return [m.get("name", "") for m in tags.json().get("models", []) if m.get("name")]
+    except Exception:
+        return []
+
+
 def unload_ollama_model(ollama_url: str, model: str) -> None:
     """Explicitly unloads the Ollama model from RAM/VRAM once analysis finishes so idle hardware stays fast."""
     if not ollama_url or not model:
@@ -295,22 +310,24 @@ def analyze_video(
     file_hash: str,
     runtime_ms: int,
     wordlist: list[str],
+    ollama_url: str = "",
+    ollama_model: str = "",
 ) -> dict[str, Any]:
     flash_thresh = float(os.getenv("FLASH_DELTA_THRESHOLD", "45"))
-    ollama_url = os.getenv("OLLAMA_URL", "").strip()
-    ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b").strip()
+    effective_url = (ollama_url or os.getenv("OLLAMA_URL", "")).strip()
+    effective_model = (ollama_model or os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b")).strip()
     min_conf = float(os.getenv("CONFIDENCE_THRESHOLD", "0.65"))
     interval_sec = int(os.getenv("SAMPLE_INTERVAL_SEC", "4"))
 
     segments: list[dict[str, Any]] = []
     segments.extend(detect_flashing_lights(video_path, flash_thresh))
     segments.extend(scan_sidecar_subtitles(video_path, wordlist))
-    if ollama_url:
+    if effective_url:
         segments.extend(
             classify_keyframes_ollama(
                 video_path,
-                ollama_url,
-                ollama_model,
+                effective_url,
+                effective_model,
                 interval_sec=interval_sec,
                 min_confidence=min_conf,
             )
@@ -318,7 +335,7 @@ def analyze_video(
 
     segments = merge_adjacent_segments(segments)
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    status = "local_ai_analyzed" if (segments or ollama_url) else "generated_skeleton"
+    status = "local_ai_analyzed" if (segments or effective_url) else "generated_skeleton"
 
     return {
         "schema_version": "1.0",

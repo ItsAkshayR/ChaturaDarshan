@@ -1,8 +1,8 @@
 import os
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from .analyzer import analyze_video, get_model_status
+from .analyzer import analyze_video, get_model_status, list_ollama_models
 
 app = FastAPI(title="ChaturaDarshan Local AI Worker", version="1.0.0")
 
@@ -14,17 +14,23 @@ class AnalyzeRequest(BaseModel):
     file_hash: str = ""
     runtime_ms: int = 0
     wordlist: list[str] = Field(default_factory=list)
+    ollama_url: str = ""
+    ollama_model: str = ""
 
 
 @app.get("/health")
-def health():
-    ollama_url = os.getenv("OLLAMA_URL", "").strip()
-    ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b").strip()
+def health(
+    ollama_url: str = Query(default=""),
+    ollama_model: str = Query(default=""),
+):
+    effective_url = (ollama_url or os.getenv("OLLAMA_URL", "")).strip()
+    effective_model = (ollama_model or os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b")).strip()
     return {
         "status": "ok",
-        "ollama_configured": bool(ollama_url),
-        "ollama_model": ollama_model,
-        "model_status": get_model_status(ollama_url, ollama_model),
+        "ollama_configured": bool(effective_url),
+        "ollama_model": effective_model,
+        "model_status": get_model_status(effective_url, effective_model),
+        "available_models": list_ollama_models(effective_url),
     }
 
 
@@ -38,4 +44,6 @@ def analyze(req: AnalyzeRequest):
         file_hash=req.file_hash,
         runtime_ms=req.runtime_ms,
         wordlist=req.wordlist,
+        ollama_url=req.ollama_url,
+        ollama_model=req.ollama_model,
     )

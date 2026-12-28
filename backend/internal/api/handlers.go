@@ -231,15 +231,34 @@ func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	var ollamaURL, ollamaModel string
+	_ = s.db.QueryRowContext(r.Context(), `SELECT value FROM app_settings WHERE key = 'ollama_url'`).Scan(&ollamaURL)
+	_ = s.db.QueryRowContext(r.Context(), `SELECT value FROM app_settings WHERE key = 'ollama_model'`).Scan(&ollamaModel)
+	ollamaURL = strings.TrimSpace(ollamaURL)
+	ollamaModel = strings.TrimSpace(ollamaModel)
+
+	healthURL := workerURL + "/health"
+	if ollamaURL != "" || ollamaModel != "" {
+		qs := make([]string, 0, 2)
+		if ollamaURL != "" {
+			qs = append(qs, "ollama_url="+ollamaURL)
+		}
+		if ollamaModel != "" {
+			qs = append(qs, "ollama_model="+ollamaModel)
+		}
+		healthURL += "?" + strings.Join(qs, "&")
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, workerURL+"/health", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ai_mode":          mode,
 			"worker_reachable": false,
-			"model":            "",
+			"model":            ollamaModel,
 			"model_status":     "unavailable",
+			"available_models": []string{},
 		})
 		return
 	}
@@ -248,33 +267,40 @@ func (s *Server) handleAIStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ai_mode":          mode,
 			"worker_reachable": false,
-			"model":            "",
+			"model":            ollamaModel,
 			"model_status":     "offline",
+			"available_models": []string{},
 		})
 		return
 	}
 	defer resp.Body.Close()
 
 	var wh struct {
-		Status           string `json:"status"`
-		OllamaConfigured bool   `json:"ollama_configured"`
-		OllamaModel      string `json:"ollama_model"`
-		ModelStatus      string `json:"model_status"`
+		Status           string   `json:"status"`
+		OllamaConfigured bool     `json:"ollama_configured"`
+		OllamaModel      string   `json:"ollama_model"`
+		ModelStatus      string   `json:"model_status"`
+		AvailableModels  []string `json:"available_models"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&wh); err != nil || resp.StatusCode != http.StatusOK {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ai_mode":          mode,
 			"worker_reachable": false,
-			"model":            "",
+			"model":            ollamaModel,
 			"model_status":     "unavailable",
+			"available_models": []string{},
 		})
 		return
+	}
+	if wh.AvailableModels == nil {
+		wh.AvailableModels = []string{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ai_mode":          mode,
 		"worker_reachable": true,
 		"model":            wh.OllamaModel,
 		"model_status":     wh.ModelStatus,
+		"available_models": wh.AvailableModels,
 	})
 }
 

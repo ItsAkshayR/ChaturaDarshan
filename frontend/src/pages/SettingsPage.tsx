@@ -18,11 +18,13 @@ export function SettingsPage() {
     media_root: string;
   } | null>(null);
   const [aiMode, setAiMode] = useState<'high' | 'low' | 'none'>('none');
-  const [aiModelStatus, setAiModelStatus] = useState<{ model: string; model_status: string } | null>(null);
+  const [aiModelStatus, setAiModelStatus] = useState<{ model: string; model_status: string; available_models: string[] } | null>(null);
   const [availableCats, setAvailableCats] = useState<string[]>(['profanity_blasphemy']);
   const [seedingPolicy, setSeedingPolicy] = useState('until_complete');
   const [tmdbKey, setTmdbKey] = useState('');
   const [aiWorkerURL, setAiWorkerURL] = useState('');
+  const [ollamaURL, setOllamaURL] = useState('');
+  const [ollamaModel, setOllamaModel] = useState('');
   const [rules, setRules] = useState<Record<string, FilterAction>>({});
   const [libraries, setLibraries] = useState<Library[]>([]);
   const [users, setUsers] = useState<AuthUser[]>([]);
@@ -54,11 +56,15 @@ export function SettingsPage() {
       ]);
       setHealth(h);
       setAiMode(fp.ai_mode || 'none');
-      setAiModelStatus(ai ? { model: ai.model, model_status: ai.model_status } : null);
+      setAiModelStatus(
+        ai ? { model: ai.model, model_status: ai.model_status, available_models: ai.available_models || [] } : null,
+      );
       setAvailableCats(fp.available_auto_categories || ['profanity_blasphemy']);
       setSeedingPolicy(s.settings.torrent_seeding_policy || 'until_complete');
       setTmdbKey(s.settings.tmdb_api_key || '');
       setAiWorkerURL(s.settings.ai_worker_url || '');
+      setOllamaURL(s.settings.ollama_url || '');
+      setOllamaModel(s.settings.ollama_model || '');
       setLibraries(libs.libraries);
       setRules(fp.rules || {});
       setWordlists(wl.terms || []);
@@ -116,8 +122,14 @@ export function SettingsPage() {
   const onSaveIntegrations = async (e: FormEvent) => {
     e.preventDefault();
     try {
-      await api.updateSettings({ tmdb_api_key: tmdbKey, ai_worker_url: aiWorkerURL });
-      flash('TMDB & Local AI worker settings saved.');
+      await api.updateSettings({
+        tmdb_api_key: tmdbKey,
+        ai_worker_url: aiWorkerURL,
+        ollama_url: ollamaURL,
+        ollama_model: ollamaModel,
+      });
+      await loadAll();
+      flash('AI model, Ollama endpoint & TMDB settings saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save integrations');
     }
@@ -372,26 +384,66 @@ export function SettingsPage() {
           <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60 space-y-4">
             <h2 className="flex items-center gap-2 text-sm font-semibold">
               <Sparkles className="h-4 w-4 text-indigo-400" />
-              Local AI Worker &amp; TMDB
+              Local AI Model, Ollama Endpoint &amp; TMDB
             </h2>
-            <form onSubmit={onSaveIntegrations} className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <input
-                type="text"
-                value={aiWorkerURL}
-                onChange={(e) => setAiWorkerURL(e.target.value)}
-                placeholder="AI Worker URL (e.g. http://ai-worker:8000)"
-                className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-              />
-              <input
-                type="password"
-                value={tmdbKey}
-                onChange={(e) => setTmdbKey(e.target.value)}
-                placeholder="TMDB v3 API Key (optional)"
-                className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-              />
-              <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500">
-                Save Integrations
-              </button>
+            <p className="text-xs text-zinc-500">
+              Switch vision models anytime without restarting Docker—type any Ollama model tag (e.g. <code>qwen2.5vl:7b</code>, <code>gemma3:4b</code>) or pick one installed on your Ollama server.
+            </p>
+            <form onSubmit={onSaveIntegrations} className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <input
+                  type="text"
+                  value={ollamaURL}
+                  onChange={(e) => setOllamaURL(e.target.value)}
+                  placeholder="Ollama Endpoint URL (e.g. http://host.docker.internal:11434)"
+                  className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                />
+                <input
+                  type="text"
+                  value={ollamaModel}
+                  onChange={(e) => setOllamaModel(e.target.value)}
+                  placeholder="Ollama Model (e.g. qwen2.5vl:7b or qwen2.5vl:3b)"
+                  className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+              {aiModelStatus && aiModelStatus.available_models.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="text-zinc-500">Installed on Ollama:</span>
+                  {aiModelStatus.available_models.map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setOllamaModel(m)}
+                      className={`rounded-full border px-2.5 py-0.5 transition ${
+                        ollamaModel === m
+                          ? 'border-indigo-500 bg-indigo-600 text-white'
+                          : 'border-zinc-300 bg-zinc-100 hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-950 dark:hover:bg-zinc-800'
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <input
+                  type="text"
+                  value={aiWorkerURL}
+                  onChange={(e) => setAiWorkerURL(e.target.value)}
+                  placeholder="AI Worker URL (e.g. http://ai-worker:8000)"
+                  className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                />
+                <input
+                  type="password"
+                  value={tmdbKey}
+                  onChange={(e) => setTmdbKey(e.target.value)}
+                  placeholder="TMDB v3 API Key (optional)"
+                  className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                />
+                <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500">
+                  Save Integrations
+                </button>
+              </div>
             </form>
 
             <div className="pt-2 space-y-2">

@@ -2,6 +2,8 @@
 set -euo pipefail
 
 # ChaturaDarshan Interactive Docker Installer (Linux & macOS)
+# Ollama runs natively on the host (for CUDA/ROCm/Apple Silicon MLX speed)
+# OR on a separate remote server — keeping Docker lightweight and fast to update.
 
 echo "================================================================"
 echo "  ChaturaDarshan — Docker Installation Wizard"
@@ -27,59 +29,93 @@ echo "[OK] Docker found:         $(docker --version)"
 echo "[OK] Docker Compose found: $(docker compose version)"
 echo ""
 
-# Shared helper: configure Ollama host for Option 1 (High-End) & Option 2 (Low-End)
+check_remote_model() {
+  local url="$1"
+  local model="$2"
+  local tags_json
+  if ! tags_json="$(curl -sf --max-time 5 "${url%/}/api/tags" 2>/dev/null)"; then
+    echo "[WARNING] Could not reach Ollama at ${url}."
+    echo "          Make sure Ollama is running and listening on OLLAMA_HOST=0.0.0.0:11434."
+    return
+  fi
+  echo "[OK] Connected to Ollama at ${url}."
+  if echo "$tags_json" | grep -q "\"${model}"; then
+    echo "[OK] Model '${model}' is already downloaded on ${url}."
+  else
+    echo "[WARNING] Model '${model}' was NOT found on ${url}."
+    echo "          Run this on your Ollama server:  ollama pull ${model}"
+  fi
+}
+
 configure_ollama_host() {
   local model="$1"
-  local allow_nvidia_prompt="$2"
 
   echo ""
-  read -rp "Are you running this on an Apple Silicon MacBook (M1/M2/M3/M4) for faster MLX/Metal Ollama? [y/N]: " IS_MAC
-  if [[ "${IS_MAC,,}" == "y" || "${IS_MAC,,}" == "yes" ]]; then
-    OLLAMA_URL="http://host.docker.internal:11434"
-    echo ""
-    echo "==> Apple Silicon MLX/Metal mode selected (${model})."
-    echo "    Docker Desktop cannot pass Apple GPUs into Linux containers, so ChaturaDarshan"
-    echo "    will connect to native host Ollama on macOS. Ollama also unloads the model"
-    echo "    immediately after analysis so your Mac stays fast when AI is idle."
-    echo ""
-    read -rp "Run one-click setup now (install Ollama via Homebrew if missing, start it, and pull ${model})? [Y/n]: " AUTO_SETUP
-    AUTO_SETUP="${AUTO_SETUP:-Y}"
-    if [[ "${AUTO_SETUP,,}" == "y" || "${AUTO_SETUP,,}" == "yes" ]]; then
-      if ! command -v ollama >/dev/null 2>&1; then
-        if command -v brew >/dev/null 2>&1; then
-          echo "==> Installing Ollama via Homebrew..."
-          brew install ollama
-        else
-          echo "[WARNING] Homebrew not found. Please install Ollama manually from https://ollama.com/download"
-          echo "          Then run: ollama pull ${model}"
-          return
-        fi
-      else
-        echo "[OK] Ollama is already installed."
-      fi
+  echo "Where will Ollama run?"
+  echo "  1) On THIS machine (native GPU / Apple Silicon MLX/Metal — recommended)"
+  echo "  2) On a SEPARATE server (enter remote Ollama endpoint URL)"
+  read -rp "Enter choice [1/2] (default: 1): " HOST_CHOICE
+  HOST_CHOICE="${HOST_CHOICE:-1}"
 
-      if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-        echo "==> Starting Ollama server in the background..."
-        nohup ollama serve >/tmp/chaturadarshan-ollama.log 2>&1 &
-        sleep 2
-      else
-        echo "[OK] Ollama server is already running."
-      fi
+  if [[ "$HOST_CHOICE" == "2" ]]; then
+    read -rp "Enter remote Ollama URL (e.g. http://192.168.1.50:11434): " REMOTE_URL
+    REMOTE_URL="${REMOTE_URL%/}"
+    if [[ -z "$REMOTE_URL" ]]; then
+      echo "[ERROR] Remote Ollama URL cannot be empty."
+      exit 1
+    fi
+    OLLAMA_URL="$REMOTE_URL"
+    check_remote_model "$OLLAMA_URL" "$model"
+    return
+  fi
 
-      echo "==> Pulling ${model} (this may take a few minutes)..."
-      ollama pull "${model}"
+  # Option 1: Local Host Machine (checks install, service status, and model presence)
+  OLLAMA_URL="http://host.docker.internal:11434"
+  echo ""
+  if ! command -v ollama >/dev/null 2>&1; then
+    echo "[INFO] Ollama is NOT installed on this machine."
+    read -rp "Install Ollama now? [Y/n]: " DO_INSTALL
+    DO_INSTALL="${DO_INSTALL:-Y}"
+    if [[ "${DO_INSTALL,,}" == "y" || "${DO_INSTALL,,}" == "yes" ]]; then
+      if [[ "$(uname -s)" == "Darwin" ]] && command -v brew >/dev/null 2>&1; then
+        echo "==> Installing Ollama via Homebrew (native Apple Silicon Metal/MLX)..."
+        brew install ollama
+      elif [[ "$(uname -s)" == "Linux" ]]; then
+        echo "==> Installing Ollama via official Linux installer..."
+        curl -fsSL https://ollama.com/install.sh | sh
+      else
+        echo "[WARNING] Please install Ollama manually from https://ollama.com/download"
+        return
+      fi
     else
-      echo "    Skipped automatic setup. When ready, run:"
-      echo "      brew install ollama && ollama serve & && ollama pull ${model}"
+      echo "    Skipped Ollama install. You can install it later and set the URL in Settings."
+      return
     fi
   else
-    OLLAMA_URL="http://ollama:11434"
-    PROFILES+=(--profile ollama)
-    if [[ "$allow_nvidia_prompt" == "yes" ]]; then
-      read -rp "Enable NVIDIA GPU passthrough for Ollama container? [y/N]: " USE_NV
-      if [[ "${USE_NV,,}" == "y" || "${USE_NV,,}" == "yes" ]]; then
-        EXTRA_FILES+=(-f docker-compose.yml -f docker-compose.gpu.yml)
-      fi
+    echo "[OK] Ollama is already installed: $(ollama --version 2>/dev/null || echo 'found')"
+  fi
+
+  if ! curl -sf --max-time 3 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+    echo "==> Starting Ollama server in the background (OLLAMA_HOST=0.0.0.0)..."
+    OLLAMA_HOST=0.0.0.0 nohup ollama serve >/tmp/chaturadarshan-ollama.log 2>&1 &
+    sleep 2
+  else
+    echo "[OK] Ollama server is already running."
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      echo "    [TIP] Ensure Ollama listens on 0.0.0.0 (OLLAMA_HOST=0.0.0.0) so Docker can reach it."
+    fi
+  fi
+
+  if ollama list 2>/dev/null | awk '{print $1}' | grep -Eq "^${model}(:|$)"; then
+    echo "[OK] Model '${model}' is already downloaded."
+  else
+    echo "[INFO] Model '${model}' is not downloaded yet."
+    read -rp "Download '${model}' now ('ollama pull ${model}')? [Y/n]: " DO_PULL
+    DO_PULL="${DO_PULL:-Y}"
+    if [[ "${DO_PULL,,}" == "y" || "${DO_PULL,,}" == "yes" ]]; then
+      ollama pull "${model}"
+    else
+      echo "    Skipped model pull. Run 'ollama pull ${model}' later or switch models inside Settings."
     fi
   fi
 }
@@ -93,14 +129,14 @@ Choose your ChaturaDarshan setup mode:
      • Min Specs:  16 GB+ RAM | 8 GB+ GPU VRAM (or Apple Silicon M1/M2/M3/M4 16 GB+) | ~10 GB disk
      • Advantages: Best accuracy for Romance/Intimacy, Nudity, Violence, Gore,
                    Horror/Jumpscares, Substance Use, Flashing Lights & Profanity.
-     • Trade-offs: Large model download (~5-6 GB) and high RAM/GPU usage during analysis
+     • Trade-offs: Large model download (~5-6 GB) and higher RAM/GPU usage during analysis
                    (model is automatically unloaded when idle so playback stays fast).
 
   2) Low-End Accurate AI Mode  [All 8 categories — Balanced]
      • Model:      qwen2.5vl:3b (4s + scene-cut sampling)
      • Min Specs:  8 GB RAM | 4-6 GB VRAM optional (CPU or Apple Silicon MLX) | ~4 GB disk
-     • Advantages: Still detects all 8 categories automatically on modest hardware.
-                   Supports Apple Silicon MLX/Metal Ollama for faster Mac analysis.
+     • Advantages: Detects all 8 categories automatically on modest hardware.
+                   Supports native host GPU / Apple Silicon MLX or a remote Ollama server.
      • Trade-offs: Slightly lower accuracy on subtle scenes; slower on CPU-only hosts.
 
   3) No AI Mode (Transcript / Subtitle Only)  [1 auto-filter category]
@@ -108,10 +144,8 @@ Choose your ChaturaDarshan setup mode:
      • Min Specs:  1 GB RAM | 1-2 CPU cores | < 300 MB disk
      • Advantages: Instant install, tiny footprint, zero AI overhead.
      • Trade-offs: ONLY Profanity/Blasphemy auto-detection (via subtitles) is enabled.
-                   Visual categories (Romance/Intimacy, Nudity, Violence, Gore,
-                   Horror, Substance Use, Flashing Lights) are DISABLED in onboarding
-                   and settings so no false promises are made (manual Timestamp Editor
-                   still works for all categories).
+                   Visual categories are DISABLED in onboarding & settings so no false
+                   promises are made (manual Timestamp Editor still works for all 8).
 
 EOF
 
@@ -126,7 +160,6 @@ OLLAMA_URL=""
 OLLAMA_MODEL="qwen2.5vl:3b"
 SAMPLE_INTERVAL="4"
 PROFILES=()
-EXTRA_FILES=()
 
 case "$CHOICE" in
   1)
@@ -135,7 +168,7 @@ case "$CHOICE" in
     OLLAMA_MODEL="qwen2.5vl:7b"
     SAMPLE_INTERVAL="2"
     PROFILES=(--profile ai)
-    configure_ollama_host "$OLLAMA_MODEL" "yes"
+    configure_ollama_host "$OLLAMA_MODEL"
     ;;
   2)
     AI_MODE="low"
@@ -143,7 +176,7 @@ case "$CHOICE" in
     OLLAMA_MODEL="qwen2.5vl:3b"
     SAMPLE_INTERVAL="4"
     PROFILES=(--profile ai)
-    configure_ollama_host "$OLLAMA_MODEL" "no"
+    configure_ollama_host "$OLLAMA_MODEL"
     ;;
   3)
     AI_MODE="none"
@@ -169,12 +202,10 @@ CONFIDENCE_THRESHOLD=0.65
 EOF
 
 echo ""
-echo "==> Wrote .env (CD_AI_MODE=${AI_MODE})"
+echo "==> Wrote .env (CD_AI_MODE=${AI_MODE}, OLLAMA_MODEL=${OLLAMA_MODEL})"
 echo "==> Starting ChaturaDarshan with Docker Compose..."
 
-if [[ "${#EXTRA_FILES[@]}" -gt 0 ]]; then
-  docker compose "${EXTRA_FILES[@]}" "${PROFILES[@]}" up --build -d
-elif [[ "${#PROFILES[@]}" -gt 0 ]]; then
+if [[ "${#PROFILES[@]}" -gt 0 ]]; then
   docker compose "${PROFILES[@]}" up --build -d
 else
   docker compose up --build -d
@@ -185,5 +216,5 @@ echo "================================================================"
 echo "  ChaturaDarshan is running!"
 echo "  URL:    http://localhost:8080"
 echo "  Mode:   ${AI_MODE}"
-echo "  Media:  ./data/media/Movies  and  ./data/media/TV"
+echo "  Tip:    You can switch Ollama models anytime in Settings!"
 echo "================================================================"

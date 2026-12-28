@@ -373,14 +373,24 @@ func (r *JobRunner) processJob(jobID string) {
 	r.completeJob(jobID, fileID, filterPath)
 }
 
+func (r *JobRunner) ollamaOverrides() (string, string) {
+	var u, m string
+	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ollama_url'`).Scan(&u)
+	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ollama_model'`).Scan(&m)
+	return strings.TrimSpace(u), strings.TrimSpace(m)
+}
+
 func (r *JobRunner) callAIWorker(workerURL, filePath, outputPath, title, fileHash string, runtimeMS int64, terms []string) (*Manifest, error) {
+	ollamaURL, ollamaModel := r.ollamaOverrides()
 	payload := map[string]any{
-		"video_path":  filePath,
-		"output_path": outputPath,
-		"title":       title,
-		"file_hash":   fileHash,
-		"runtime_ms":  runtimeMS,
-		"wordlist":    terms,
+		"video_path":   filePath,
+		"output_path":  outputPath,
+		"title":        title,
+		"file_hash":    fileHash,
+		"runtime_ms":   runtimeMS,
+		"wordlist":     terms,
+		"ollama_url":   ollamaURL,
+		"ollama_model": ollamaModel,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

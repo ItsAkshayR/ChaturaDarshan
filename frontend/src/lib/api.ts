@@ -278,6 +278,7 @@ export const api = {
       worker_reachable: boolean;
       model: string;
       model_status: 'ready' | 'pulling' | 'missing' | 'unavailable' | 'offline' | 'not_configured' | 'disabled';
+      available_models: string[];
     }>('/api/ai/status'),
 
   listTorrents: () =>

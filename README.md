@@ -10,38 +10,45 @@
 
 ---
 
-## Features
+## Supported Scene Filter Categories (What We Can Block)
+
+Users choose their preferred action (**Allow**, **Mute Audio**, **Blackout Video**, **Blackout + Mute**, or **Skip Scene**) for each category during first-login onboarding and anytime in **Settings**:
+
+| Category | What It Filters | Auto-Detected in AI Modes (`high`/`low`) | Auto-Detected in No-AI Mode (`none`) |
+| :--- | :--- | :---: | :---: |
+| **Romance / Intimacy** | Romantic or intimate scenes | Yes | Disabled *(manual editor only)* |
+| **Nudity** | Partial or explicit nudity | Yes | Disabled *(manual editor only)* |
+| **Violence / Fights** | Physical fights, weapons, combat | Yes | Disabled *(manual editor only)* |
+| **Gore** | Graphic injuries or blood | Yes | Disabled *(manual editor only)* |
+| **Horror / Jumpscares** | Sudden scares or disturbing horror | Yes | Disabled *(manual editor only)* |
+| **Flashing Lights** | Rapid strobe / photosensitive sequences | Yes *(FFmpeg luminance check)* | Disabled *(manual editor only)* |
+| **Profanity / Blasphemy** | Swear words or religious slurs / blasphemy | Yes *(subtitle cue scan)* | **Yes** *(subtitle cue scan)* |
+| **Substance Use** | Alcohol, smoking, or drug scenes | Yes | Disabled *(manual editor only)* |
+
+> **Manual Timestamp Editor:** Regardless of AI mode, you can always mark `Start` (`[`) and `End` (`]`) ranges while watching and save them directly to `<video>.filter.json` for **any** of the 8 categories above.
+
+---
+
+## Key Features
 
 - **Lightweight Single-Binary + Docker Server:** Go 1.24 backend with embedded React 19 + TypeScript + Tailwind CSS UI and pure-Go SQLite (`WAL` mode).
 - **Universal Playback Pipeline:** 3-tier FFmpeg engine (**Direct Play** HTTP 206, **Remux** `-c:v copy` HLS, **Transcode** H.264 HLS with optional HW acceleration) + on-demand WebVTT subtitles.
-- **Honest, Hardware-Aware Scene Filtering:**
-  - **First-Login Onboarding Wizard:** Users choose their preferred action (`Allow`, `Mute Audio`, `Blackout Video`, `Blackout + Mute`, or `Skip Scene`) for each available category.
-  - **No False Promises:** If you install **No AI Mode**, visual categories are automatically disabled in Onboarding & Settings so only **Profanity / Blasphemy** (transcript/subtitle scan) is presented as automatic. Manual Timestamp Editor remains available for all 8 categories.
-  - **Millisecond-Accurate Player Sync:** High-frequency `requestAnimationFrame` loop executes skips, blackouts, and mutes cleanly without stalling playback.
-  - **1:1 `.filter.json` Folder Parity:** Every video file `<name>.<ext>` expects a matching `<name>.filter.json` inside the exact same folder. Missing manifests trigger an in-player alert with **Generate Now**, **Open Editor**, or **Play Anyway**.
-- **Embedded Torrent & Magnet Engine (`anacrolix/torrent`):**
-  - Paste a `magnet:?` link or upload a `.torrent` file directly in the **Downloads Dashboard**.
-  - Live SSE stats: download speed, upload/seeding speed, percentage, downloaded/total size, and seeded size.
-  - **Seeding Policy Setting:** `Off`, `Seed Until Complete` (auto-stops at 100%), or `Keep Seeding`.
-  - **Download-Before-Filter Gate:** `.filter.json` generation is held until a torrent reaches **100% completion**.
-- **Auth & TV-Friendly Design:**
-  - Admin & User **Username + Password** login (Argon2id hashed).
-  - **Device-bound 4–6 digit PIN quick relogin** for Fire TV Stick / Android TV remotes.
-  - **Dark / Light Themes**, **Continue Watching** row, TMDB poster/metadata caching, and a thin **Android TV / Fire TV WebView APK wrapper** (`tv-app/`).
+- **External / Host Ollama Architecture (Zero Docker Bloat):** Ollama is **not** bundled inside Docker Compose—keeping containers small, fast to update, and letting you use native GPU acceleration (Apple Silicon Metal/MLX, NVIDIA CUDA, AMD ROCm) or a separate LAN GPU server.
+- **Switch AI Models Right from the UI:** In **Settings → Local AI Model, Ollama Endpoint & TMDB**, admins can type any Ollama vision model tag (e.g., `qwen2.5vl:7b`, `gemma3:4b`, `llama3.2-vision:11b`) or click any model already installed on their Ollama server—no Docker restart or repo changes required!
+- **Zero AI Overhead When Idle:** The AI worker has no background inference loop and explicitly unloads the model (`keep_alive: 0`) right after analyzing a video so RAM/VRAM stay free for playback.
+- **1:1 `.filter.json` Folder Parity:** Every video file `<name>.<ext>` expects a matching `<name>.filter.json` inside the exact same folder. Missing manifests trigger an in-player alert with **Generate Now**, **Open Editor**, or **Play Anyway**.
+- **Embedded Torrent & Magnet Engine (`anacrolix/torrent`):** Live SSE **Downloads Dashboard**, configurable seeding policy (`Off`, `Seed Until Complete`, `Keep Seeding`), and a strict **download-before-filter gate** (`.filter.json` analysis only starts after reaching 100%).
+- **Auth & TV-Friendly Design:** Username/Password login (Argon2id) + **device-bound 4–6 digit PIN quick relogin**, **Dark / Light Themes**, **Continue Watching**, TMDB artwork caching, and a thin **Fire TV / Android TV WebView APK wrapper** (`tv-app/`).
 
 ---
 
 ## Installation Tiers, Trade-offs & Minimum Hardware
 
-The interactive Docker installer lets you pick the right mode for your hardware—so you know exact capabilities and trade-offs up front:
-
-| Mode | Model & Sampling | Minimum Hardware | Advantages | Trade-offs | Active Auto-Filter Categories |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. High-End AI** (`CD_AI_MODE=high`) | `qwen2.5vl:7b` (scene-cut + every 2s) | **16 GB+ RAM**, **8 GB+ GPU VRAM** *(or Apple Silicon M1/M2/M3/M4 16 GB+)*, **~10 GB disk** | Highest accuracy across all visual & audio categories. Best for subtle scenes. | Large download (~5–6 GB) and high RAM/GPU usage. | **All 8 categories** |
-| **2. Low-End Accurate AI** (`CD_AI_MODE=low`) | `qwen2.5vl:3b` (scene-cut + every 4s) | **8 GB RAM**, 4–6 GB VRAM optional (CPU works), **~4 GB disk** | Detects all 8 categories automatically on modest servers and mini-PCs. | Slightly lower accuracy on brief/subtle scenes; slower on CPU-only hosts. | **All 8 categories** |
-| **3. No AI — Transcript Only** (`CD_AI_MODE=none`) | None (`chaturadarshan` only) | **1 GB RAM**, 1–2 CPU cores, **< 300 MB disk** | Instant install, tiny footprint, runs on almost any device. | **Only** subtitle/transcript profanity filtering is automatic; visual categories are disabled in UI. | **`Profanity / Blasphemy` only** *(manual Timestamp Editor still works for all 8)* |
-
-> **Apple Silicon MacBook Tip (M1/M2/M3/M4):** Docker Desktop on macOS cannot pass Apple's GPU into Linux containers, so running Ollama inside Docker on a Mac falls back to slow CPU. When you choose **High-End AI** in `scripts/install.sh` and confirm you are on an Apple Silicon Mac, the installer automatically configures `OLLAMA_URL=http://host.docker.internal:11434` so you can run **native Metal/MLX-accelerated Ollama** on macOS for much faster analysis!
+| Mode | Default Model & Sampling | Minimum Hardware | Advantages | Trade-offs |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. High-End AI** (`CD_AI_MODE=high`) | `qwen2.5vl:7b` (scene-cut + every 2s) | **16 GB+ RAM**, **8 GB+ GPU VRAM** *(or Apple Silicon M1/M2/M3/M4 16 GB+)*, **~10 GB disk** | Highest accuracy across all 8 categories, best for subtle scenes. | Large model download (~5–6 GB) and higher RAM/GPU usage during analysis. |
+| **2. Low-End Accurate AI** (`CD_AI_MODE=low`) | `qwen2.5vl:3b` (scene-cut + every 4s) | **8 GB RAM**, 4–6 GB VRAM optional (CPU or Apple Silicon MLX), **~4 GB disk** | Detects all 8 categories automatically on modest hardware. | Slightly lower accuracy on brief/subtle scenes; slower on CPU-only hosts. |
+| **3. No AI — Transcript Only** (`CD_AI_MODE=none`) | None (`chaturadarshan` only) | **1 GB RAM**, 1–2 CPU cores, **< 300 MB disk** | Instant install, tiny footprint, zero AI overhead. | **Only** subtitle profanity/blasphemy auto-detection is enabled; visual categories are disabled in UI. |
 
 ---
 
@@ -64,10 +71,12 @@ chmod +x scripts/install.sh
 ```
 
 Both wizards automatically:
-1. Verify **Docker** and **Docker Compose v2** are installed (with direct install links if missing).
-2. Show the 3 modes above with advantages, trade-offs, and minimum specs.
-3. Ask about **Apple Silicon MLX/Metal Ollama** (on macOS/Linux script) or **NVIDIA GPU passthrough** for High-End AI.
-4. Write `.env` and start the exact Docker Compose stack needed.
+1. Verify **Docker** and **Docker Compose v2** are installed.
+2. Present the 3 tiers above with advantages, trade-offs, and minimum specs.
+3. Ask whether Ollama runs on **this same machine** *(checks if Ollama is installed, running, and whether the model is already downloaded—offering to install/start/pull it for you)* **or on a separate remote server** *(pings the URL and verifies whether the required model is pulled there)*.
+4. Write `.env` and start the lightweight Docker Compose stack.
+
+> **Tip for Linux / Remote Ollama Servers:** Native Ollama listens on `127.0.0.1:11434` by default. Set `OLLAMA_HOST=0.0.0.0` on your Ollama machine so Docker containers or other LAN devices can reach it.
 
 Open **`http://localhost:8080`** (or `http://<your-server-lan-ip>:8080` from another device) to create your Admin account!
 
@@ -85,11 +94,10 @@ A thin full-screen WebView APK wrapper lives in [`tv-app/`](tv-app/README.md). B
 ChaturaDarshan/
 ├── ARCHITECTURE.md          # Complete v3.1 system architecture blueprint
 ├── Dockerfile               # Multi-stage static Go + React + FFmpeg image
-├── docker-compose.yml       # Env-driven server + optional AI/Ollama profiles
-├── docker-compose.gpu.yml   # NVIDIA CUDA passthrough override for Ollama
+├── docker-compose.yml       # Lightweight server + optional ai-worker profile
 ├── backend/                 # Go server, SQLite, auth, FFmpeg, TMDB, torrents
 ├── frontend/                # React 19 + TypeScript + Vite + Tailwind v4 SPA
-├── ai-worker/               # Python/FastAPI Local AI scene analyzer
+├── ai-worker/               # Python/FastAPI scene analyzer (connects to host/remote Ollama)
 ├── tv-app/                  # Thin Kotlin WebView wrapper for Fire TV / Android TV
 └── scripts/                 # Interactive Docker installers (Linux/macOS & Windows)
 ```
@@ -109,8 +117,6 @@ data/media/
     ├── SampleSeries.S01E01.mkv
     └── SampleSeries.S01E01.filter.json
 ```
-
-If a `.filter.json` file is missing when you play a video, the player notifies you immediately with quick actions to **Generate Now**, **Open Timestamp Editor**, or **Play Anyway**.
 
 ---
 

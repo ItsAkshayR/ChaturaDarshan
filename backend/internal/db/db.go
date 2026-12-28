@@ -191,6 +191,8 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 INSERT OR IGNORE INTO app_settings (key, value) VALUES ('torrent_seeding_policy', 'until_complete');
 INSERT OR IGNORE INTO app_settings (key, value) VALUES ('tmdb_api_key', '');
 INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ai_worker_url', '');
+INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ollama_url', '');
+INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ollama_model', '');
 `
 	if _, err := conn.Exec(schema); err != nil {
 		return err
