@@ -1,23 +1,46 @@
-export type FilterAction = 'allow' | 'mute' | 'blackout' | 'blackout_mute' | 'skip';
+import taxonomyData from './taxonomy.json';
 
-export const FILTER_CATEGORIES: { id: string; label: string; desc: string }[] = [
-  { id: 'romance_intimacy', label: 'Romance / Intimacy', desc: 'Romantic or intimate scenes' },
-  { id: 'nudity', label: 'Nudity', desc: 'Partial or explicit nudity' },
-  { id: 'violence', label: 'Violence / Fights', desc: 'Physical fights, weapons, combat' },
-  { id: 'gore', label: 'Gore', desc: 'Graphic injuries or blood' },
-  { id: 'horror_jumpscare', label: 'Horror / Jumpscares', desc: 'Sudden scares or disturbing horror' },
-  { id: 'flashing_lights', label: 'Flashing Lights', desc: 'Rapid strobe/photosensitive sequences' },
-  { id: 'profanity_blasphemy', label: 'Profanity / Blasphemy', desc: 'Swear words or religious slurs/blasphemy' },
-  { id: 'substance_use', label: 'Substance Use', desc: 'Alcohol, smoking, or drug scenes' },
-];
+export type FilterAction = 'allow' | 'mute' | 'blur' | 'blur_mute' | 'blackout' | 'blackout_mute' | 'skip';
+
+export interface SubcategoryDef {
+  id: string;
+  label: string;
+  desc: string;
+  detection: string;
+}
+
+export interface CategoryDef {
+  id: string;
+  label: string;
+  desc: string;
+  detection: string;
+  subcategories: SubcategoryDef[];
+}
+
+export const TAXONOMY_CATEGORIES: CategoryDef[] = taxonomyData.categories;
+export const FILTER_CATEGORIES: CategoryDef[] = TAXONOMY_CATEGORIES;
+
+export function getCategoryLabel(catId: string): string {
+  return TAXONOMY_CATEGORIES.find((c) => c.id === catId)?.label || catId;
+}
+
+export function getSubcategoryLabel(catId: string, subId?: string): string {
+  if (!subId) return '';
+  const cat = TAXONOMY_CATEGORIES.find((c) => c.id === catId);
+  return cat?.subcategories.find((s) => s.id === subId)?.label || subId;
+}
 
 export const ACTION_LABELS: Record<FilterAction, string> = {
   allow: 'Allow',
   mute: 'Mute Audio',
+  blur: 'Blur Video',
+  blur_mute: 'Blur + Mute',
   blackout: 'Blackout Video',
   blackout_mute: 'Blackout + Mute',
   skip: 'Skip Scene',
 };
+
+export const ALL_ACTIONS: FilterAction[] = ['allow', 'mute', 'blur', 'blur_mute', 'blackout', 'blackout_mute', 'skip'];
 
 export interface AuthUser {
   id: string;
@@ -90,6 +113,7 @@ export interface FilterSegment {
   start_ms: number;
   end_ms: number;
   category: string;
+  subcategory?: string;
   severity: string;
   confidence: number;
   source: string;

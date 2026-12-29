@@ -128,6 +128,7 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/media/{id}/tmdb-match", s.requireAdmin(s.handleTMDBMatch))
 
 			// Scene Filters & Onboarding
+			priv.Get("/filters/taxonomy", s.handleGetTaxonomy)
 			priv.Get("/filters/preferences", s.handleGetFilterPrefs)
 			priv.Put("/filters/preferences", s.handleSaveFilterPrefs)
 			priv.Get("/filters/media/{fileId}", s.handleGetManifest)
@@ -180,11 +181,17 @@ func (s *Server) effectiveAIMode() string {
 }
 
 func (s *Server) availableAutoCategories() []string {
+	keys := make([]string, 0, len(filter.ValidRuleKeys))
 	if s.effectiveAIMode() == "none" {
-		// Honest gating: without AI, only transcript/subtitle-based profanity/blasphemy filtering runs automatically.
-		return []string{"profanity_blasphemy"}
+		for k := range filter.TextAutoRuleKeys {
+			keys = append(keys, k)
+		}
+		return keys
 	}
-	return filter.Categories
+	for k := range filter.ValidRuleKeys {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -1077,6 +1084,12 @@ func (s *Server) handleSaveProgress(w http.ResponseWriter, r *http.Request) {
 
 // --- Scene Filtering Preferences & Sidecar Manifests ---
 
+func (s *Server) handleGetTaxonomy(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"taxonomy": filter.LoadedTaxonomy,
+	})
+}
+
 func (s *Server) handleGetFilterPrefs(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	rules := map[string]string{}
@@ -1096,6 +1109,7 @@ func (s *Server) handleGetFilterPrefs(w http.ResponseWriter, r *http.Request) {
 	avail := s.availableAutoCategories()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"categories":                filter.Categories,
+		"taxonomy":                  filter.LoadedTaxonomy,
 		"available_auto_categories": avail,
 		"ai_mode":                   s.effectiveAIMode(),
 		"rules":                     rules,
@@ -1118,6 +1132,9 @@ func (s *Server) handleSaveFilterPrefs(w http.ResponseWriter, r *http.Request) {
 	}
 	sanitized := map[string]string{}
 	for cat, act := range req.Rules {
+		if !filter.ValidRuleKeys[cat] {
+			continue
+		}
 		if !filter.ValidActions[act] {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid action %q for %s", act, cat))
 			return

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,22 +24,71 @@ import (
 	"github.com/ItsAkshayR/ChaturaDarshan/backend/internal/media"
 )
 
-// Categories lists all supported filter categories in canonical display order.
-var Categories = []string{
-	"romance_intimacy",
-	"nudity",
-	"violence",
-	"gore",
-	"horror_jumpscare",
-	"flashing_lights",
-	"profanity_blasphemy",
-	"substance_use",
+//go:embed taxonomy.json
+var taxonomyRaw []byte
+
+// SubcategoryDef describes a fine-grained filter sub-category.
+type SubcategoryDef struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Desc      string `json:"desc"`
+	Detection string `json:"detection"`
 }
 
-// ValidActions lists allowed playback actions per category.
+// CategoryDef describes a main filter category and its child sub-categories.
+type CategoryDef struct {
+	ID            string           `json:"id"`
+	Label         string           `json:"label"`
+	Desc          string           `json:"desc"`
+	Detection     string           `json:"detection"`
+	Subcategories []SubcategoryDef `json:"subcategories"`
+}
+
+// Taxonomy holds the full 12-category hierarchy loaded from taxonomy.json.
+type Taxonomy struct {
+	Version    string        `json:"version"`
+	Categories []CategoryDef `json:"categories"`
+}
+
+// LoadedTaxonomy is the parsed canonical taxonomy.
+var LoadedTaxonomy Taxonomy
+
+// Categories lists all 12 main filter category IDs in canonical display order.
+var Categories []string
+
+// ValidRuleKeys contains all valid parent IDs and dotted parent.child IDs.
+var ValidRuleKeys = map[string]bool{}
+
+// TextAutoRuleKeys contains rule keys auto-detected in No-AI (transcript-only) mode.
+var TextAutoRuleKeys = map[string]bool{}
+
+func init() {
+	if err := json.Unmarshal(taxonomyRaw, &LoadedTaxonomy); err != nil {
+		panic(fmt.Sprintf("invalid embedded taxonomy.json: %v", err))
+	}
+	for _, cat := range LoadedTaxonomy.Categories {
+		Categories = append(Categories, cat.ID)
+		ValidRuleKeys[cat.ID] = true
+		if cat.Detection == "text" {
+			TextAutoRuleKeys[cat.ID] = true
+		}
+		for _, sub := range cat.Subcategories {
+			dotted := cat.ID + "." + sub.ID
+			ValidRuleKeys[dotted] = true
+			if sub.Detection == "text" {
+				TextAutoRuleKeys[dotted] = true
+				TextAutoRuleKeys[cat.ID] = true
+			}
+		}
+	}
+}
+
+// ValidActions lists allowed playback actions per category/sub-category.
 var ValidActions = map[string]bool{
 	"allow":         true,
 	"mute":          true,
+	"blur":          true,
+	"blur_mute":     true,
 	"blackout":      true,
 	"blackout_mute": true,
 	"skip":          true,
@@ -55,14 +105,15 @@ type ManifestMedia struct {
 
 // Segment represents a single flagged timestamp interval.
 type Segment struct {
-	ID         string  `json:"id"`
-	StartMS    int64   `json:"start_ms"`
-	EndMS      int64   `json:"end_ms"`
-	Category   string  `json:"category"`
-	Severity   string  `json:"severity"`
-	Confidence float64 `json:"confidence"`
-	Source     string  `json:"source"` // manual | subtitle_scan | local_ai | imported
-	Note       string  `json:"note"`
+	ID          string  `json:"id"`
+	StartMS     int64   `json:"start_ms"`
+	EndMS       int64   `json:"end_ms"`
+	Category    string  `json:"category"`
+	Subcategory string  `json:"subcategory,omitempty"`
+	Severity    string  `json:"severity"`
+	Confidence  float64 `json:"confidence"`
+	Source      string  `json:"source"` // manual | subtitle_scan | local_ai | imported
+	Note        string  `json:"note"`
 }
 
 // Manifest is the portable .filter.json schema stored 1:1 alongside each video file.
@@ -188,14 +239,15 @@ func ScanSubtitleFile(subPath string, terms []string, padBeforeMS, padAfterMS in
 					s = 0
 				}
 				out = append(out, Segment{
-					ID:         "sub_" + uuid.NewString()[:8],
-					StartMS:    s,
-					EndMS:      endMS + padAfterMS,
-					Category:   "profanity_blasphemy",
-					Severity:   "medium",
-					Confidence: 0.85,
-					Source:     "subtitle_scan",
-					Note:       "Matched subtitle cue",
+					ID:          "sub_" + uuid.NewString()[:8],
+					StartMS:     s,
+					EndMS:       endMS + padAfterMS,
+					Category:    "language_religion",
+					Subcategory: "strong_profanity",
+					Severity:    "medium",
+					Confidence:  0.85,
+					Source:      "subtitle_scan",
+					Note:        "Matched subtitle cue",
 				})
 				break
 			}
@@ -373,24 +425,27 @@ func (r *JobRunner) processJob(jobID string) {
 	r.completeJob(jobID, fileID, filterPath)
 }
 
-func (r *JobRunner) ollamaOverrides() (string, string) {
-	var u, m string
+func (r *JobRunner) ollamaOverrides() (string, string, int) {
+	var u, m, iv string
 	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ollama_url'`).Scan(&u)
 	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ollama_model'`).Scan(&m)
-	return strings.TrimSpace(u), strings.TrimSpace(m)
+	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ai_sample_interval_sec'`).Scan(&iv)
+	interval, _ := strconv.Atoi(strings.TrimSpace(iv))
+	return strings.TrimSpace(u), strings.TrimSpace(m), interval
 }
 
 func (r *JobRunner) callAIWorker(workerURL, filePath, outputPath, title, fileHash string, runtimeMS int64, terms []string) (*Manifest, error) {
-	ollamaURL, ollamaModel := r.ollamaOverrides()
+	ollamaURL, ollamaModel, sampleInterval := r.ollamaOverrides()
 	payload := map[string]any{
-		"video_path":   filePath,
-		"output_path":  outputPath,
-		"title":        title,
-		"file_hash":    fileHash,
-		"runtime_ms":   runtimeMS,
-		"wordlist":     terms,
-		"ollama_url":   ollamaURL,
-		"ollama_model": ollamaModel,
+		"video_path":          filePath,
+		"output_path":         outputPath,
+		"title":               title,
+		"file_hash":           fileHash,
+		"runtime_ms":          runtimeMS,
+		"wordlist":            terms,
+		"ollama_url":          ollamaURL,
+		"ollama_model":        ollamaModel,
+		"sample_interval_sec": sampleInterval,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

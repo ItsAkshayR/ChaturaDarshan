@@ -1,0 +1,180 @@
+{
+  "version": "2.0",
+  "categories": [
+    {
+      "id": "romance_intimacy",
+      "label": "Romance & Intimacy",
+      "desc": "Romantic gestures, kissing, intimacy, or sexual content",
+      "detection": "vlm",
+      "subcategories": [
+        { "id": "affection_touch", "label": "Hugging & Holding Hands", "desc": "Warm hugs, holding hands, or arm around shoulder", "detection": "vlm" },
+        { "id": "cheek_forehead_kiss", "label": "Cheek or Forehead Kiss", "desc": "Gentle peck on cheek, forehead, or hand", "detection": "vlm" },
+        { "id": "closed_mouth_kiss", "label": "Brief / Closed-Mouth Kiss", "desc": "Short closed-mouth kiss on the lips", "detection": "vlm" },
+        { "id": "passionate_kiss", "label": "Passionate / Open-Mouth Kiss", "desc": "Prolonged or open-mouth kissing", "detection": "vlm" },
+        { "id": "making_out", "label": "Making Out (Clothed)", "desc": "Heavy petting or clothed intimacy on bed/couch", "detection": "vlm" },
+        { "id": "implied_sex", "label": "Implied Intimacy (Fade-to-Black)", "desc": "Under sheets, silhouettes, or implied sexual intimacy", "detection": "vlm" },
+        { "id": "explicit_sex", "label": "Explicit Sexual Content", "desc": "Depicted sexual acts or intercourse", "detection": "vlm" },
+        { "id": "sexual_assault", "label": "Sexual Assault or Harassment", "desc": "Non-consensual sexual content or harassment", "detection": "vlm" }
+      ]
+    },
+    {
+      "id": "nudity_modesty",
+      "label": "Nudity & Modesty",
+      "desc": "Gender-specific partial or explicit nudity and revealing attire",
+      "detection": "vlm",
+      "subcategories": [
+        { "id": "male_shirtless", "label": "Shirtless Man (Bare Chest)", "desc": "Bare-chested male at beach, gym, or home", "detection": "vlm" },
+        { "id": "male_underwear_swimwear", "label": "Man in Swimwear or Underwear", "desc": "Male in briefs, boxers, or tight swimwear", "detection": "vlm" },
+        { "id": "male_explicit_nudity", "label": "Explicit Male Nudity", "desc": "Exposed male genitals or full rear nudity", "detection": "vlm" },
+        { "id": "female_revealing_attire", "label": "Revealing Women's Attire", "desc": "Swimwear, lingerie, cleavage, or very revealing outfits", "detection": "vlm" },
+        { "id": "female_partial_nudity", "label": "Partial Female Nudity", "desc": "Topless, side, or rear female nudity", "detection": "vlm" },
+        { "id": "female_explicit_nudity", "label": "Explicit Female Nudity", "desc": "Full frontal or exposed female nudity", "detection": "vlm" },
+        { "id": "non_sexual_nudity", "label": "Non-Sexual Nudity", "desc": "Artistic, medical, childbirth, or historical nudity", "detection": "vlm" },
+        { "id": "suggestive_dancing", "label": "Suggestive or Provocative Dancing", "desc": "Sensual dancing or stripping", "detection": "vlm" }
+      ]
+    },
+    {
+      "id": "violence_combat",
+      "label": "Violence & Fighting",
+      "desc": "Physical fights, weapons, gunfire, war, or abuse",
+      "detection": "vlm",
+      "subcategories": [
+        { "id": "slap_push_scuffle", "label": "Slapping, Pushing & Shoving", "desc": "Minor physical altercations or slaps", "detection": "vlm" },
+        { "id": "stylized_action_fight", "label": "Action & Martial Arts Fights", "desc": "Choreographed action, stunts, or superhero fights", "detection": "vlm" },
+        { "id": "brutal_hand_to_hand", "label": "Brutal Beatings & Realistic Fights", "desc": "Prolonged realistic beatings, stomping, or choking", "detection": "vlm" },
+        { "id": "gun_display_threat", "label": "Guns Drawn or Threatened", "desc": "Pointing or brandishing firearms without firing", "detection": "vlm" },
+        { "id": "gunfire_shootout", "label": "Gunfire & Shootouts", "desc": "Active shooting, gunfights, or bullet impacts", "detection": "vlm" },
+        { "id": "melee_weapons", "label": "Knives, Swords & Stabbing", "desc": "Bladed weapons, stabbing, or slashing", "detection": "vlm" },
+        { "id": "explosions_war", "label": "Explosions & War Combat", "desc": "Bombs, airstrikes, or battlefield combat", "detection": "vlm" },
+        { "id": "torture_sadism", "label": "Torture & Cruelty", "desc": "Intentional torture or severe interrogation pain", "detection": "vlm" },
+        { "id": "domestic_abuse", "label": "Domestic or Partner Abuse", "desc": "Partner or family physical abuse", "detection": "vlm" }
+      ]
+    },
+    {
+      "id": "gore_medical",
+      "label": "Blood, Gore & Medical",
+      "desc": "Blood, graphic wounds, surgery, needles, or bodily fluids",
+      "detection": "vlm",
+      "subcategories": [
+        { "id": "minor_blood", "label": "Minor Blood & Cuts", "desc": "Nosebleeds, small cuts, or bandages", "detection": "vlm" },
+        { "id": "heavy_blood_wounds", "label": "Heavy Bleeding & Wounds", "desc": "Bleeding wounds, blood pools, or splatter", "detection": "vlm" },
+        { "id": "graphic_gore", "label": "Graphic Gore & Dismemberment", "desc": "Dismemberment, decapitation, or exposed organs", "detection": "vlm" },
+        { "id": "medical_surgery", "label": "Surgery, Needles & Injections", "desc": "Surgical procedures, IV drips, or syringes", "detection": "vlm" },
+        { "id": "vomit_bodily_fluids", "label": "Vomiting & Bodily Fluids", "desc": "Vomiting, spitting blood, or graphic fluids", "detection": "vlm" },
+        { "id": "corpses_dead_bodies", "label": "Dead Bodies & Autopsies", "desc": "Corpses, morgues, autopsies, or caskets", "detection": "vlm" }
+      ]
+    },
+    {
+      "id": "horror_suspense",
+      "label": "Horror & Suspense",
+      "desc": "Jumpscares, ghosts, monsters, stalking, or claustrophobia",
+      "detection": "vlm",
+      "subcategories": [
+        { "id": "eerie_atmosphere", "label": "Creepy or Tense Atmosphere", "desc": "Dark, eerie mood without sudden shock", "detection": "vlm" },
+        { "id": "jumpscare", "label": "Sudden Jumpscares", "desc": "Sudden visual or audio shock moments", "detection": "vlm" },
+        { "id": "monsters_demons_ghosts", "label": "Ghosts, Monsters & Demons", "desc": "Supernatural entities, zombies, or possessed faces", "detection": "vlm" },
+        { "id": "body_distortion", "label": "Disturbing or Distorted Faces", "desc": "Uncanny faces or unnatural body horror", "detection": "vlm" },
+        { "id": "stalking_home_invasion", "label": "Stalking & Home Invasions", "desc": "Being chased, watched, or trapped during break-ins", "detection": "vlm" },
+        { "id": "claustrophobia_drowning", "label": "Drowning, Suffocation & Trapped Spaces", "desc": "Buried alive, drowning, or tight spaces", "detection": "vlm" }
+      ]
+    },
+    {
+      "id": "self_harm_trauma",
+      "label": "Self-Harm & Emotional Trauma",
+      "desc": "Self-harm, suicide depictions/talk, child endangerment, or pregnancy loss",
+      "detection": "hybrid",
+      "subcategories": [
+        { "id": "self_harm_cutting", "label": "Self-Harm (Cutting or Burning)", "desc": "Cutting, burning, or harming oneself", "detection": "vlm" },
+        { "id": "suicide_ideation_dialogue", "label": "Suicidal Talk or Thoughts", "desc": "Spoken or subtitled suicidal thoughts", "detection": "text" },
+        { "id": "suicide_attempt_depiction", "label": "Suicide Attempts Shown", "desc": "Hanging, jumping, overdosing, or lethal attempt", "detection": "vlm" },
+        { "id": "child_harm_distress", "label": "Children in Danger or Harmed", "desc": "Children endangered, abducted, or harmed", "detection": "vlm" },
+        { "id": "miscarriage_infant_loss", "label": "Pregnancy or Infant Loss", "desc": "Miscarriage or infant loss scenes", "detection": "hybrid" }
+      ]
+    },
+    {
+      "id": "animal_harm",
+      "label": "Animal Harm",
+      "desc": "Animal distress, death, hunting, slaughter, or animal fighting",
+      "detection": "vlm",
+      "subcategories": [
+        { "id": "animal_distress", "label": "Animal Injured or in Distress", "desc": "Frightened, injured, or suffering animal", "detection": "vlm" },
+        { "id": "animal_death", "label": "Animal Death", "desc": "Animal dying or killed on screen", "detection": "vlm" },
+        { "id": "animal_slaughter_hunting", "label": "Hunting, Butchering & Slaughter", "desc": "Hunting, meat slaughter, or butchering", "detection": "vlm" },
+        { "id": "animal_fighting", "label": "Animal Fighting", "desc": "Dogfighting, cockfighting, or forced animal combat", "detection": "vlm" }
+      ]
+    },
+    {
+      "id": "language_religion",
+      "label": "Language, Abuse & Religious Respect",
+      "desc": "Profanity, slurs, blasphemy, religious mockery, or verbal abuse",
+      "detection": "text",
+      "subcategories": [
+        { "id": "mild_language", "label": "Mild Swear Words", "desc": "Mild cursing or heckling", "detection": "text" },
+        { "id": "strong_profanity", "label": "Strong Profanity", "desc": "Heavy swearing or explicit language", "detection": "text" },
+        { "id": "sexual_dialogue_innuendo", "label": "Sexually Explicit Talk & Jokes", "desc": "Dirty jokes or graphic sexual dialogue", "detection": "text" },
+        { "id": "hate_speech_slurs", "label": "Hate Speech & Slurs", "desc": "Racial, caste, ethnic, gender, or disability slurs", "detection": "text" },
+        { "id": "blasphemy_oaths", "label": "Blasphemy & Profane Oaths", "desc": "Taking sacred names in vain or cursing deity", "detection": "text" },
+        { "id": "religious_mockery", "label": "Mocking Religion, Deities or Beliefs", "desc": "Mocking faiths, deities, prophets, or scriptures", "detection": "text" },
+        { "id": "sacred_place_desecration", "label": "Violence or Disrespect in Sacred Places", "desc": "Violence or disrespect inside temples, mosques, or churches", "detection": "vlm" },
+        { "id": "verbal_abuse_screaming", "label": "Intense Yelling & Verbal Abuse", "desc": "Severe screaming, gaslighting, or emotional abuse", "detection": "text" }
+      ]
+    },
+    {
+      "id": "substances_addiction",
+      "label": "Substances & Addictions",
+      "desc": "Smoking, alcohol, intoxication, drugs, needles, or gambling",
+      "detection": "vlm",
+      "subcategories": [
+        { "id": "smoking_tobacco_vaping", "label": "Smoking, Cigarettes & Vaping", "desc": "Cigarettes, cigars, hookah, or vapes", "detection": "vlm" },
+        { "id": "alcohol_drinking", "label": "Alcohol & Drinking", "desc": "Beer, wine, spirits, bars, or toasting", "detection": "vlm" },
+        { "id": "drunkenness_intoxication", "label": "Drunkenness & Passing Out", "desc": "Binge drinking, slurring, or passing out", "detection": "vlm" },
+        { "id": "cannabis_marijuana", "label": "Marijuana / Cannabis", "desc": "Smoking or using cannabis or edibles", "detection": "vlm" },
+        { "id": "hard_drugs_use", "label": "Illegal Drugs & Pills", "desc": "Snorting, smoking, or taking illegal drugs", "detection": "vlm" },
+        { "id": "drug_needles_overdose", "label": "Drug Needles & Overdose", "desc": "Syringe injection, overdose, or seizures", "detection": "vlm" },
+        { "id": "gambling_betting", "label": "Gambling & Betting", "desc": "Casinos, card betting, or compulsive gambling", "detection": "vlm" }
+      ]
+    },
+    {
+      "id": "sensory_medical",
+      "label": "Flashing Lights & Sensory Triggers",
+      "desc": "Strobe flashes, sirens, shaky camera, loud noises, or high-pitch ringing",
+      "detection": "signal",
+      "subcategories": [
+        { "id": "rapid_strobe_flashing", "label": "Rapid Strobe & Flashing Lights", "desc": "Fast bright/dark strobe bursts (epilepsy/migraine)", "detection": "signal" },
+        { "id": "color_flicker_sirens", "label": "Flashing Sirens & Color Flickers", "desc": "Rapid red/blue sirens or neon flickers", "detection": "signal" },
+        { "id": "shaky_cam_motion", "label": "Shaky Camera & Spinning Motion", "desc": "Intense handheld shake or spinning POV", "detection": "signal" },
+        { "id": "sudden_loud_noise", "label": "Sudden Loud Noises & Screams", "desc": "Abrupt explosions, alarms, gunshots, or screams", "detection": "signal" },
+        { "id": "high_pitch_tinnitus", "label": "High-Pitched Ringing (Tinnitus)", "desc": "Ear-ringing or shrill feedback tones", "detection": "signal" }
+      ]
+    },
+    {
+      "id": "phobias",
+      "label": "Phobias",
+      "desc": "Snakes, spiders, heights, deep water, clowns, hole clusters, or fire",
+      "detection": "vlm",
+      "subcategories": [
+        { "id": "snakes_reptiles", "label": "Snakes & Reptiles", "desc": "Snakes, vipers, or slithering close-ups", "detection": "vlm" },
+        { "id": "spiders_insects", "label": "Spiders, Insects & Swarms", "desc": "Spiders, roaches, swarms, maggots, or worms", "detection": "vlm" },
+        { "id": "heights_falling", "label": "Heights & Falling", "desc": "Cliffs, high ledges, or falling POV", "detection": "vlm" },
+        { "id": "deep_water_ocean", "label": "Deep Water & Sharks", "desc": "Dark deep water, sharks, or underwater traps", "detection": "vlm" },
+        { "id": "clowns_dolls_masks", "label": "Creepy Clowns & Dolls", "desc": "Creepy clowns, mannequins, or porcelain dolls", "detection": "vlm" },
+        { "id": "holes_clusters", "label": "Clusters of Holes (Trypophobia)", "desc": "Tight hole or bump cluster patterns", "detection": "vlm" },
+        { "id": "fire_burning", "label": "Fire & Burning Scenes", "desc": "Building fires or flames engulfing people", "detection": "vlm" }
+      ]
+    },
+    {
+      "id": "sensitive_themes",
+      "label": "Sensitive Social, Crime & Spiritual Themes",
+      "desc": "Crashes, kidnapping, bullying, infidelity, occult rituals, or sacred depictions",
+      "detection": "vlm",
+      "subcategories": [
+        { "id": "car_crash_disasters", "label": "Car Crashes & Disasters", "desc": "Traffic collisions, plane crashes, or building collapses", "detection": "vlm" },
+        { "id": "kidnapping_captivity", "label": "Kidnapping & Captivity", "desc": "Abduction, hostages, or people chained/locked up", "detection": "vlm" },
+        { "id": "bullying_humiliation", "label": "Severe Bullying & Humiliation", "desc": "School/workplace bullying or public shaming", "detection": "vlm" },
+        { "id": "cheating_infidelity", "label": "Cheating & Infidelity", "desc": "Emotional or physical betrayal plotlines", "detection": "vlm" },
+        { "id": "occult_witchcraft_rituals", "label": "Witchcraft, Occult & Dark Rituals", "desc": "Black magic, séances, pentagrams, or dark rituals", "detection": "vlm" },
+        { "id": "sacred_figure_depiction", "label": "Visual Depiction of Sacred Figures", "desc": "Visual depiction of revered or prophetic figures", "detection": "vlm" }
+      ]
+    }
+  ]
+}

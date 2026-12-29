@@ -12,31 +12,47 @@ import {
   Trash2,
   Save,
   Sparkles,
+  ListFilter,
+  Play,
 } from 'lucide-react';
 import {
+  ACTION_LABELS,
   api,
-  FILTER_CATEGORIES,
   FilterAction,
   FilterManifest,
   FilterSegment,
   formatTimestamp,
+  getCategoryLabel,
+  getSubcategoryLabel,
   MediaItem,
   StreamStartResponse,
+  TAXONOMY_CATEGORIES,
 } from '../lib/api';
 
 const ACTION_PRIORITY: Record<FilterAction, number> = {
   allow: 0,
   mute: 1,
-  blackout: 2,
-  blackout_mute: 3,
-  skip: 4,
+  blur: 2,
+  blur_mute: 3,
+  blackout: 4,
+  blackout_mute: 5,
+  skip: 6,
 };
 
 interface ActiveRule {
   start_ms: number;
   end_ms: number;
   category: string;
+  subcategory?: string;
   action: FilterAction;
+}
+
+function resolveSegmentAction(rules: Record<string, FilterAction>, category: string, subcategory?: string): FilterAction {
+  if (subcategory) {
+    const dotted = `${category}.${subcategory}`;
+    if (rules[dotted] !== undefined) return rules[dotted];
+  }
+  return rules[category] || 'allow';
 }
 
 export function PlayerPage() {
@@ -60,14 +76,19 @@ export function PlayerPage() {
 
   // Real-time filter overlay state
   const [blackoutActive, setBlackoutActive] = useState(false);
+  const [blurActive, setBlurActive] = useState(false);
   const [activeLabel, setActiveLabel] = useState('');
   const [skipToast, setSkipToast] = useState('');
+
+  // Per-video Scene Breakdown Dashboard filter
+  const [breakdownCat, setBreakdownCat] = useState<string>('all');
 
   // Timestamp Editor state
   const [editorOpen, setEditorOpen] = useState(false);
   const [markStart, setMarkStart] = useState<number | null>(null);
   const [markEnd, setMarkEnd] = useState<number | null>(null);
-  const [editCategory, setEditCategory] = useState('violence');
+  const [editCategory, setEditCategory] = useState(TAXONOMY_CATEGORIES[0].id);
+  const [editSubcategory, setEditSubcategory] = useState(TAXONOMY_CATEGORIES[0].subcategories[0]?.id || '');
   const [editNote, setEditNote] = useState('');
   const [editorMsg, setEditorMsg] = useState('');
   const [generating, setGenerating] = useState(false);
@@ -80,10 +101,7 @@ export function PlayerPage() {
       setLoading(true);
       setError('');
       try {
-        const [{ item: mediaItem }, prefs] = await Promise.all([
-          api.getMedia(id),
-          api.getFilterPrefs(),
-        ]);
+        const [{ item: mediaItem }, prefs] = await Promise.all([api.getMedia(id), api.getFilterPrefs()]);
         if (!active) return;
         setItem(mediaItem);
         setRules(prefs.rules || {});
@@ -123,18 +141,39 @@ export function PlayerPage() {
     };
   }, [id]);
 
-  // Compile active sorted filter timeline from manifest + user rules
+  // Compile active sorted filter timeline using parent->child inheritance
   const activeTimeline = useMemo<ActiveRule[]>(() => {
     if (!manifest?.segments?.length) return [];
     const list: ActiveRule[] = [];
     for (const seg of manifest.segments) {
-      const action = rules[seg.category] || 'allow';
+      const action = resolveSegmentAction(rules, seg.category, seg.subcategory);
       if (action === 'allow' || seg.end_ms <= seg.start_ms) continue;
-      list.push({ start_ms: seg.start_ms, end_ms: seg.end_ms, category: seg.category, action });
+      list.push({
+        start_ms: seg.start_ms,
+        end_ms: seg.end_ms,
+        category: seg.category,
+        subcategory: seg.subcategory,
+        action,
+      });
     }
     list.sort((a, b) => a.start_ms - b.start_ms || ACTION_PRIORITY[b.action] - ACTION_PRIORITY[a.action]);
     return list;
   }, [manifest, rules]);
+
+  // Group counts for the Per-Video Scene Breakdown Dashboard
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const seg of manifest?.segments || []) {
+      counts[seg.category] = (counts[seg.category] || 0) + 1;
+    }
+    return counts;
+  }, [manifest]);
+
+  const breakdownSegments = useMemo(() => {
+    const segs = manifest?.segments || [];
+    if (breakdownCat === 'all') return segs;
+    return segs.filter((s) => s.category === breakdownCat);
+  }, [manifest, breakdownCat]);
 
   // Attach Direct Play or HLS stream
   useEffect(() => {
@@ -185,22 +224,26 @@ export function PlayerPage() {
         }
 
         if (winning) {
+          const friendlyName =
+            getSubcategoryLabel(winning.category, winning.subcategory) || getCategoryLabel(winning.category);
           if (winning.action === 'skip') {
             let targetMs = winning.end_ms;
-            // Chain adjacent skips so back-to-back scenes do not flicker
             for (const r of activeTimeline) {
               if (r.action === 'skip' && r.start_ms <= targetMs + 250 && r.end_ms > targetMs) {
                 targetMs = r.end_ms;
               }
             }
             video.currentTime = Math.max(0, (targetMs - offsetMs) / 1000 + 0.05);
-            setSkipToast(`Skipped: ${winning.category.replace(/_/g, ' ')}`);
+            setSkipToast(`Skipped: ${friendlyName}`);
             setTimeout(() => setSkipToast(''), 2200);
           } else {
             const shouldBlackout = winning.action === 'blackout' || winning.action === 'blackout_mute';
-            const shouldMute = winning.action === 'mute' || winning.action === 'blackout_mute';
+            const shouldBlur = winning.action === 'blur' || winning.action === 'blur_mute';
+            const shouldMute =
+              winning.action === 'mute' || winning.action === 'blackout_mute' || winning.action === 'blur_mute';
             setBlackoutActive(shouldBlackout);
-            setActiveLabel(winning.category.replace(/_/g, ' '));
+            setBlurActive(shouldBlur);
+            setActiveLabel(friendlyName);
             if (shouldMute && !filterMutedRef.current) {
               userMutedRef.current = video.muted;
               video.muted = true;
@@ -209,6 +252,7 @@ export function PlayerPage() {
           }
         } else {
           setBlackoutActive(false);
+          setBlurActive(false);
           setActiveLabel('');
           if (filterMutedRef.current) {
             video.muted = userMutedRef.current;
@@ -217,6 +261,7 @@ export function PlayerPage() {
         }
       } else {
         setBlackoutActive(false);
+        setBlurActive(false);
         setActiveLabel('');
         if (filterMutedRef.current) {
           video.muted = userMutedRef.current;
@@ -239,11 +284,8 @@ export function PlayerPage() {
       if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'SELECT') return;
       const offsetMs = (streamInfo?.start_sec || 0) * 1000;
       const nowMs = Math.floor(video.currentTime * 1000 + offsetMs);
-      if (e.key === '[') {
-        setMarkStart(nowMs);
-      } else if (e.key === ']') {
-        setMarkEnd(nowMs);
-      }
+      if (e.key === '[') setMarkStart(nowMs);
+      else if (e.key === ']') setMarkEnd(nowMs);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -263,6 +305,14 @@ export function PlayerPage() {
     }, 10000);
     return () => clearInterval(timer);
   }, [id, item, streamInfo]);
+
+  const jumpToMS = (ms: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+    const offsetMs = (streamInfo?.start_sec || 0) * 1000;
+    video.currentTime = Math.max(0, (ms - offsetMs) / 1000);
+    void video.play().catch(() => {});
+  };
 
   const onGenerateNow = async () => {
     if (!item) return;
@@ -293,13 +343,14 @@ export function PlayerPage() {
       start_ms: markStart,
       end_ms: markEnd,
       category: editCategory,
+      subcategory: editSubcategory || undefined,
       severity: 'medium',
       confidence: 1,
       source: 'manual',
       note: editNote.trim(),
     };
     const base: FilterManifest = manifest || {
-      schema_version: '1.0',
+      schema_version: '2.0',
       media: { title: item?.title || '', runtime_ms: item?.runtime_ms || 0, file_hash: '', release_label: '' },
       status: 'edited',
       generated_at: new Date().toISOString(),
@@ -332,9 +383,10 @@ export function PlayerPage() {
 
   const missingManifest = manifestStatus === 'missing';
   const durationMs = item?.runtime_ms || 1;
+  const currentEditorCat = TAXONOMY_CATEGORIES.find((c) => c.id === editCategory) || TAXONOMY_CATEGORIES[0];
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <Link
@@ -374,7 +426,7 @@ export function PlayerPage() {
           ) : (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-400">
               <CheckCircle2 className="h-3.5 w-3.5" />
-              {manifest?.segments.length ?? 0} filter rule(s)
+              {manifest?.segments.length ?? 0} detected scene(s)
             </span>
           )}
         </div>
@@ -423,7 +475,7 @@ export function PlayerPage() {
         <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-4 text-sm text-red-400">{error}</div>
       )}
 
-      {/* Video Player Canvas + Real-time Blackout & Skip Overlay */}
+      {/* Video Player Canvas + Blackout / Blur / Skip Overlays */}
       <div className="relative overflow-hidden rounded-2xl border border-zinc-800 bg-black shadow-2xl">
         {loading ? (
           <div className="flex aspect-video items-center justify-center text-sm text-zinc-400">Preparing stream…</div>
@@ -433,7 +485,8 @@ export function PlayerPage() {
             controls
             playsInline
             crossOrigin="use-credentials"
-            className="aspect-video w-full bg-black"
+            style={blurActive ? { filter: 'blur(28px)' } : undefined}
+            className="aspect-video w-full bg-black transition-[filter] duration-150"
           >
             {item?.subtitle_tracks
               ?.filter((t) => selectedSub === String(t.index))
@@ -457,11 +510,22 @@ export function PlayerPage() {
           }`}
         >
           {activeLabel && (
-            <span className="rounded-full border border-zinc-700 bg-zinc-900/90 px-4 py-1.5 text-xs uppercase tracking-wider text-zinc-300">
-              Filtered: {activeLabel}
+            <span className="rounded-full border border-zinc-700 bg-zinc-900/90 px-4 py-1.5 text-xs font-medium text-zinc-200">
+              Blacked Out: {activeLabel}
             </span>
           )}
         </div>
+
+        {/* Soft Blur overlay badge */}
+        {blurActive && !blackoutActive && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25 backdrop-blur-2xl">
+            {activeLabel && (
+              <span className="rounded-full border border-white/20 bg-black/70 px-4 py-1.5 text-xs font-medium text-white shadow">
+                Blurred: {activeLabel}
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Non-blocking Skip toast */}
         {skipToast && (
@@ -477,10 +541,11 @@ export function PlayerPage() {
           {manifest.segments.map((seg) => {
             const left = Math.min(100, (seg.start_ms / durationMs) * 100);
             const width = Math.max(0.6, ((seg.end_ms - seg.start_ms) / durationMs) * 100);
+            const label = getSubcategoryLabel(seg.category, seg.subcategory) || getCategoryLabel(seg.category);
             return (
               <div
                 key={seg.id}
-                title={`${seg.category.replace(/_/g, ' ')}: ${formatTimestamp(seg.start_ms)} – ${formatTimestamp(seg.end_ms)}`}
+                title={`${label}: ${formatTimestamp(seg.start_ms)} – ${formatTimestamp(seg.end_ms)}`}
                 className="absolute top-0 h-full bg-amber-500/90"
                 style={{ left: `${left}%`, width: `${width}%` }}
               />
@@ -546,7 +611,7 @@ export function PlayerPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-5">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-6">
             <button
               type="button"
               onClick={() => {
@@ -569,11 +634,25 @@ export function PlayerPage() {
             </button>
             <select
               value={editCategory}
-              onChange={(e) => setEditCategory(e.target.value)}
+              onChange={(e) => {
+                const nextCat = e.target.value;
+                setEditCategory(nextCat);
+                const found = TAXONOMY_CATEGORIES.find((c) => c.id === nextCat);
+                setEditSubcategory(found?.subcategories[0]?.id || '');
+              }}
               className="rounded-lg border border-zinc-300 bg-zinc-50 px-2.5 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
             >
-              {FILTER_CATEGORIES.map((c) => (
+              {TAXONOMY_CATEGORIES.map((c) => (
                 <option key={c.id} value={c.id}>{c.label}</option>
+              ))}
+            </select>
+            <select
+              value={editSubcategory}
+              onChange={(e) => setEditSubcategory(e.target.value)}
+              className="rounded-lg border border-zinc-300 bg-zinc-50 px-2.5 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+            >
+              {currentEditorCat.subcategories.map((s) => (
+                <option key={s.id} value={s.id}>{s.label}</option>
               ))}
             </select>
             <input
@@ -594,31 +673,125 @@ export function PlayerPage() {
           </div>
 
           {editorMsg && <p className="text-xs text-indigo-400">{editorMsg}</p>}
-
-          <div className="max-h-56 overflow-y-auto divide-y divide-zinc-200 rounded-lg border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
-            {!manifest?.segments?.length ? (
-              <div className="p-3 text-xs text-zinc-500">No filter segments defined yet.</div>
-            ) : (
-              manifest.segments.map((seg) => (
-                <div key={seg.id} className="flex items-center justify-between px-3 py-2 text-xs">
-                  <div>
-                    <span className="font-mono text-indigo-400">
-                      {formatTimestamp(seg.start_ms)} – {formatTimestamp(seg.end_ms)}
-                    </span>
-                    <span className="ml-2 rounded bg-zinc-200 px-1.5 py-0.5 uppercase text-[10px] dark:bg-zinc-800">
-                      {seg.category.replace(/_/g, ' ')}
-                    </span>
-                    {seg.note && <span className="ml-2 text-zinc-500">{seg.note}</span>}
-                  </div>
-                  <button onClick={() => removeSegment(seg.id)} className="text-red-400 hover:text-red-300">
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
         </section>
       )}
+
+      {/* Per-Video Scene Breakdown Dashboard */}
+      <section className="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900/70 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="flex items-center gap-2 text-sm font-semibold">
+              <ListFilter className="h-4 w-4 text-indigo-400" />
+              Scene Breakdown for This Video
+            </h2>
+            <p className="text-xs text-zinc-500">
+              See every detected or manually marked scene in this video, how your profile handles it, and jump to inspect.
+            </p>
+          </div>
+          {!missingManifest && item && (
+            <button
+              onClick={() => void onGenerateNow()}
+              disabled={generating}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+              {generating ? 'Re-analyzing…' : 'Re-run AI Scan'}
+            </button>
+          )}
+        </div>
+
+        {/* Category Summary Chips */}
+        {manifest && manifest.segments.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              onClick={() => setBreakdownCat('all')}
+              className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+                breakdownCat === 'all'
+                  ? 'border-indigo-500 bg-indigo-600 text-white'
+                  : 'border-zinc-300 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950'
+              }`}
+            >
+              All Scenes ({manifest.segments.length})
+            </button>
+            {Object.entries(categoryCounts).map(([catId, count]) => (
+              <button
+                key={catId}
+                onClick={() => setBreakdownCat(catId)}
+                className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+                  breakdownCat === catId
+                    ? 'border-indigo-500 bg-indigo-600 text-white'
+                    : 'border-zinc-300 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950'
+                }`}
+              >
+                {getCategoryLabel(catId)} ({count})
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Scene List */}
+        <div className="max-h-72 overflow-y-auto divide-y divide-zinc-200 rounded-lg border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+          {!manifest?.segments?.length ? (
+            <div className="p-4 text-xs text-zinc-500">
+              {missingManifest
+                ? 'No .filter.json manifest yet. Click "Generate Now" above or use the Timestamp Editor.'
+                : 'No flagged scenes detected in this video — clean playback!'}
+            </div>
+          ) : (
+            breakdownSegments.map((seg) => {
+              const userAction = resolveSegmentAction(rules, seg.category, seg.subcategory);
+              const subLabel = getSubcategoryLabel(seg.category, seg.subcategory);
+              return (
+                <div key={seg.id} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-medium text-indigo-400">
+                        {formatTimestamp(seg.start_ms)} – {formatTimestamp(seg.end_ms)}
+                      </span>
+                      <span className="font-semibold">{getCategoryLabel(seg.category)}</span>
+                      {subLabel && (
+                        <span className="rounded bg-zinc-200 px-2 py-0.5 text-[11px] dark:bg-zinc-800">
+                          {subLabel}
+                        </span>
+                      )}
+                    </div>
+                    {seg.note && <div className="text-[11px] text-zinc-500">{seg.note}</div>}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium ${
+                        userAction === 'allow'
+                          ? 'bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400'
+                          : 'bg-indigo-500/20 text-indigo-400'
+                      }`}
+                    >
+                      {ACTION_LABELS[userAction]}
+                    </span>
+                    <button
+                      onClick={() => jumpToMS(seg.start_ms)}
+                      className="inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-1 text-[11px] hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                      title="Jump to scene"
+                    >
+                      <Play className="h-3 w-3" />
+                      Jump
+                    </button>
+                    {editorOpen && (
+                      <button
+                        onClick={() => removeSegment(seg.id)}
+                        className="text-red-400 hover:text-red-300"
+                        title="Remove segment"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
     </div>
   );
 }

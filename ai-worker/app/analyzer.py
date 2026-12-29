@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,30 +12,23 @@ from typing import Any
 
 import httpx
 
-CATEGORIES = [
-    "romance_intimacy",
-    "nudity",
-    "violence",
-    "gore",
-    "horror_jumpscare",
-    "flashing_lights",
-    "profanity_blasphemy",
-    "substance_use",
-]
+TAXONOMY_PATH = Path(__file__).with_name("taxonomy.json")
+with TAXONOMY_PATH.open("r", encoding="utf-8") as _tf:
+    TAXONOMY = json.load(_tf)
+
+CATEGORY_MAP: dict[str, dict[str, Any]] = {c["id"]: c for c in TAXONOMY["categories"]}
+MAIN_CATEGORIES: list[str] = list(CATEGORY_MAP.keys())
 
 CUE_TIME_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
 )
 
+_pull_lock = threading.Lock()
+_pulling_models: set[str] = set()
+
 
 def _to_ms(h: str, m: str, s: str, ms: str) -> int:
     return (int(h) * 3600 + int(m) * 60 + int(s)) * 1000 + int(ms)
-
-
-import threading
-
-_pull_lock = threading.Lock()
-_pulling_models: set[str] = set()
 
 
 def get_model_status(ollama_url: str, model: str) -> str:
@@ -98,7 +92,6 @@ def ensure_ollama_model(ollama_url: str, model: str) -> None:
         with httpx.Client(timeout=900.0) as client:
             client.post(f"{base}/api/pull", json={"name": model, "stream": False})
     except Exception:
-        # Best-effort; caller will handle unavailable Ollama gracefully.
         pass
     finally:
         with _pull_lock:
@@ -106,10 +99,7 @@ def ensure_ollama_model(ollama_url: str, model: str) -> None:
 
 
 def detect_flashing_lights(video_path: str, threshold: float = 45.0) -> list[dict[str, Any]]:
-    """
-    Uses FFmpeg signalstats metadata to detect rapid YAVG luminance swings
-    (strobe / flashing-light sequences) for photosensitive viewers.
-    """
+    """Uses FFmpeg signalstats metadata to detect rapid luminance swings (strobe/flashing lights)."""
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-i", video_path,
@@ -156,7 +146,8 @@ def detect_flashing_lights(video_path: str, threshold: float = 45.0) -> list[dic
                 "id": f"ai_flash_{uuid.uuid4().hex[:8]}",
                 "start_ms": max(0, window[0] - 250),
                 "end_ms": window[-1] + 500,
-                "category": "flashing_lights",
+                "category": "sensory_medical",
+                "subcategory": "rapid_strobe_flashing",
                 "severity": "high",
                 "confidence": 0.88,
                 "source": "local_ai",
@@ -167,6 +158,7 @@ def detect_flashing_lights(video_path: str, threshold: float = 45.0) -> list[dic
 
 
 def scan_sidecar_subtitles(video_path: str, wordlist: list[str]) -> list[dict[str, Any]]:
+    """Optional bonus pass when .srt/.vtt subtitles exist on disk."""
     if not wordlist:
         return []
     vp = Path(video_path)
@@ -200,7 +192,8 @@ def scan_sidecar_subtitles(video_path: str, wordlist: list[str]) -> list[dict[st
                     "id": f"ai_sub_{uuid.uuid4().hex[:8]}",
                     "start_ms": max(0, start_ms - 150),
                     "end_ms": end_ms + 200,
-                    "category": "profanity_blasphemy",
+                    "category": "language_religion",
+                    "subcategory": "strong_profanity",
                     "severity": "medium",
                     "confidence": 0.86,
                     "source": "local_ai",
@@ -209,93 +202,163 @@ def scan_sidecar_subtitles(video_path: str, wordlist: list[str]) -> list[dict[st
     return segments
 
 
-def classify_keyframes_ollama(
+def _build_main_prompt() -> str:
+    cat_lines = "\n".join(f'- "{c["id"]}": {c["label"]} ({c["desc"]})' for c in TAXONOMY["categories"])
+    return (
+        "Inspect this video frame for content filtering. Does it depict ANY of these 12 categories?\n"
+        f"{cat_lines}\n"
+        'Reply ONLY as compact JSON: {"category": "none" or one category id above, "confidence": 0.0-1.0, "note": "short reason"}.'
+    )
+
+
+def _build_sub_prompt(cat_id: str) -> str:
+    cat = CATEGORY_MAP[cat_id]
+    sub_lines = "\n".join(f'- "{s["id"]}": {s["label"]} — {s["desc"]}' for s in cat["subcategories"])
+    return (
+        f'This frame matched "{cat["label"]}". Pick the single most accurate sub-category:\n'
+        f"{sub_lines}\n"
+        'Reply ONLY as compact JSON: {"subcategory": one id above, "confidence": 0.0-1.0, "note": "short reason"}.'
+    )
+
+
+def classify_chunks_ollama(
     video_path: str,
     ollama_url: str,
     model: str,
-    interval_sec: int = 4,
+    interval_sec: int = 2,
     min_confidence: float = 0.65,
 ) -> list[dict[str, Any]]:
     """
-    Samples keyframes on scene cuts plus every `interval_sec` seconds and sends
-    them to a local Ollama VLM (e.g., qwen2.5vl:7b, qwen2.5vl:3b, moondream)
-    for context-aware multi-category classification.
+    Divides the video into low-resolution (384px wide) 1-2s chunks:
+      Step 1: Ask Ollama if any of the 12 main categories exist. If "none", move on immediately.
+      Step 2: If hit, ask Ollama for the exact sub-category within that matched category.
+    Works even when videos have no subtitles.
     """
     if not ollama_url:
         return []
     ensure_ollama_model(ollama_url, model)
 
+    main_prompt = _build_main_prompt()
     segments: list[dict[str, Any]] = []
-    prompt = (
-        "Inspect this video frame strictly for content filtering. "
-        "Reply ONLY as compact JSON: {\"category\": \"none\" | "
-        + " | ".join(f'"{c}"' for c in CATEGORIES)
-        + ", \"confidence\": 0.0-1.0, \"note\": \"short reason\"}."
-    )
 
     with tempfile.TemporaryDirectory(prefix="cd-ai-") as tmp:
-        out_pat = os.path.join(tmp, "frame_%05d.jpg")
-        # Scene-cut aware extraction + regular interval fallback so brief scenes are captured.
-        vf = f"select='gt(scene,0.35)+isnan(prev_selected_t)+gte(t-prev_selected_t,{interval_sec})',scale=512:-1"
+        out_pat = os.path.join(tmp, "chunk_%06d.jpg")
+        # Low-resolution (384px) chunk sampling + mpdecimate to skip near-duplicate frames.
+        # showinfo logs exact pts_time for every kept frame so timestamps stay frame-accurate.
+        vf = (
+            f"fps=1/{interval_sec},"
+            "mpdecimate=hi=768:lo=320:frac=0.33,"
+            "scale=384:-1,"
+            "showinfo"
+        )
         cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "ffmpeg", "-hide_banner", "-loglevel", "info",
             "-i", video_path,
             "-vf", vf,
             "-vsync", "vfr",
             "-q:v", "6",
             out_pat,
         ]
-        subprocess.run(cmd, capture_output=True, timeout=900, check=False)
-        frames = sorted(Path(tmp).glob("frame_*.jpg"))
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900, check=False)
+        pts_times: list[float] = []
+        for line in proc.stderr.splitlines():
+            if "pts_time:" in line:
+                m = re.search(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)", line)
+                if m:
+                    pts_times.append(float(m.group(1)))
+
+        frames = sorted(Path(tmp).glob("chunk_*.jpg"))
         try:
             with httpx.Client(timeout=90.0) as client:
+                endpoint = f"{ollama_url.rstrip('/')}/api/generate"
                 for idx, frame in enumerate(frames):
                     img_b64 = base64.b64encode(frame.read_bytes()).decode("ascii")
                     try:
-                        resp = client.post(
-                            f"{ollama_url.rstrip('/')}/api/generate",
+                        # Step 1: Fast 12-category check
+                        r1 = client.post(
+                            endpoint,
                             json={
                                 "model": model,
-                                "prompt": prompt,
+                                "prompt": main_prompt,
                                 "images": [img_b64],
                                 "stream": False,
                                 "format": "json",
                                 "keep_alive": "2m",
                             },
                         )
-                        if resp.status_code != 200:
+                        if r1.status_code != 200:
                             continue
-                        data = json.loads(resp.json().get("response", "{}"))
-                        cat = data.get("category", "none")
-                        conf = float(data.get("confidence", 0.0))
-                        if cat in CATEGORIES and conf >= min_confidence:
-                            start_ms = idx * interval_sec * 1000
-                            segments.append({
-                                "id": f"ai_vlm_{uuid.uuid4().hex[:8]}",
-                                "start_ms": start_ms,
-                                "end_ms": start_ms + interval_sec * 1000,
-                                "category": cat,
-                                "severity": "high" if conf >= 0.85 else "medium",
-                                "confidence": round(conf, 3),
-                                "source": "local_ai",
-                                "note": str(data.get("note", ""))[:120],
-                            })
+                        d1 = json.loads(r1.json().get("response", "{}"))
+                        cat = d1.get("category", "none")
+                        conf = float(d1.get("confidence", 0.0))
+                        if cat not in CATEGORY_MAP or conf < min_confidence:
+                            continue
+
+                        # Step 2: Targeted sub-category refinement on hit
+                        subcat = ""
+                        note = str(d1.get("note", ""))[:120]
+                        valid_subs = {s["id"] for s in CATEGORY_MAP[cat]["subcategories"]}
+                        try:
+                            r2 = client.post(
+                                endpoint,
+                                json={
+                                    "model": model,
+                                    "prompt": _build_sub_prompt(cat),
+                                    "images": [img_b64],
+                                    "stream": False,
+                                    "format": "json",
+                                    "keep_alive": "2m",
+                                },
+                            )
+                            if r2.status_code == 200:
+                                d2 = json.loads(r2.json().get("response", "{}"))
+                                candidate_sub = d2.get("subcategory", "")
+                                if candidate_sub in valid_subs:
+                                    subcat = candidate_sub
+                                if d2.get("note"):
+                                    note = str(d2.get("note", ""))[:120]
+                        except Exception:
+                            pass
+
+                        # Exact video timestamp from showinfo pts_time (fallback to idx * interval_sec)
+                        pts_sec = pts_times[idx] if idx < len(pts_times) else idx * interval_sec
+                        start_ms = int(pts_sec * 1000)
+                        if idx + 1 < len(pts_times):
+                            next_ms = int(pts_times[idx + 1] * 1000)
+                            end_ms = min(next_ms, start_ms + max(interval_sec * 1000, 2000))
+                        else:
+                            end_ms = start_ms + interval_sec * 1000
+                        if end_ms <= start_ms:
+                            end_ms = start_ms + interval_sec * 1000
+
+                        segments.append({
+                            "id": f"ai_vlm_{uuid.uuid4().hex[:8]}",
+                            "start_ms": start_ms,
+                            "end_ms": end_ms,
+                            "category": cat,
+                            "subcategory": subcat,
+                            "severity": "high" if conf >= 0.85 else "medium",
+                            "confidence": round(conf, 3),
+                            "source": "local_ai",
+                            "note": note,
+                        })
                     except Exception:
                         continue
         finally:
-            # Release GPU/RAM immediately once analysis completes so idle hardware stays fast.
             unload_ollama_model(ollama_url, model)
-    return merge_adjacent_segments(segments)
+
+    return merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
 
 
 def merge_adjacent_segments(segments: list[dict[str, Any]], gap_ms: int = 1500) -> list[dict[str, Any]]:
     if not segments:
         return []
-    ordered = sorted(segments, key=lambda s: (s["category"], s["start_ms"], s["end_ms"]))
+    ordered = sorted(segments, key=lambda s: (s["category"], s.get("subcategory", ""), s["start_ms"], s["end_ms"]))
     merged: list[dict[str, Any]] = [ordered[0]]
     for seg in ordered[1:]:
         prev = merged[-1]
-        if seg["category"] == prev["category"] and seg["start_ms"] <= prev["end_ms"] + gap_ms:
+        same_group = seg["category"] == prev["category"] and seg.get("subcategory", "") == prev.get("subcategory", "")
+        if same_group and seg["start_ms"] <= prev["end_ms"] + gap_ms:
             prev["end_ms"] = max(prev["end_ms"], seg["end_ms"])
             prev["confidence"] = max(prev["confidence"], seg["confidence"])
         else:
@@ -312,24 +375,26 @@ def analyze_video(
     wordlist: list[str],
     ollama_url: str = "",
     ollama_model: str = "",
+    sample_interval_sec: int = 0,
 ) -> dict[str, Any]:
     flash_thresh = float(os.getenv("FLASH_DELTA_THRESHOLD", "45"))
     effective_url = (ollama_url or os.getenv("OLLAMA_URL", "")).strip()
     effective_model = (ollama_model or os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b")).strip()
     min_conf = float(os.getenv("CONFIDENCE_THRESHOLD", "0.65"))
-    interval_sec = int(os.getenv("SAMPLE_INTERVAL_SEC", "4"))
+    env_interval = int(os.getenv("SAMPLE_INTERVAL_SEC", "2"))
+    interval_sec = max(1, min(10, sample_interval_sec if sample_interval_sec > 0 else env_interval))
 
     segments: list[dict[str, Any]] = []
     segments.extend(detect_flashing_lights(video_path, flash_thresh))
     segments.extend(scan_sidecar_subtitles(video_path, wordlist))
     if effective_url:
         segments.extend(
-            classify_keyframes_ollama(
+            classify_chunks_ollama(
                 video_path,
                 effective_url,
                 effective_model,
                 interval_sec=interval_sec,
-                min_confidence=min_conf,
+                min_confidence=min_confidence_clamp(min_conf),
             )
         )
 
@@ -338,7 +403,7 @@ def analyze_video(
     status = "local_ai_analyzed" if (segments or effective_url) else "generated_skeleton"
 
     return {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "media": {
             "title": title,
             "runtime_ms": runtime_ms,
@@ -350,3 +415,7 @@ def analyze_video(
         "updated_at": now,
         "segments": segments,
     }
+
+
+def min_confidence_clamp(val: float) -> float:
+    return max(0.1, min(0.99, val))

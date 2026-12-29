@@ -16,6 +16,7 @@ class AnalyzeRequest(BaseModel):
     wordlist: list[str] = Field(default_factory=list)
     ollama_url: str = ""
     ollama_model: str = ""
+    sample_interval_sec: int = 0
 
 
 @app.get("/health")
@@ -46,4 +47,5 @@ def analyze(req: AnalyzeRequest):
         wordlist=req.wordlist,
         ollama_url=req.ollama_url,
         ollama_model=req.ollama_model,
+        sample_interval_sec=req.sample_interval_sec,
     )

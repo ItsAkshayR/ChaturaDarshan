@@ -1,9 +1,8 @@
 import { FormEvent, useEffect, useState } from 'react';
 import { FolderPlus, Trash2, RefreshCw, KeyRound, Users, HardDrive, Server, Shield, Sparkles } from 'lucide-react';
-import { ACTION_LABELS, api, AuthUser, FILTER_CATEGORIES, FilterAction, Library } from '../lib/api';
+import { api, AuthUser, FilterAction, Library } from '../lib/api';
+import { CategoryFilterEditor } from '../components/CategoryFilterEditor';
 import { useAuthStore } from '../store/auth';
-
-const ACTIONS: FilterAction[] = ['allow', 'mute', 'blackout', 'blackout_mute', 'skip'];
 
 export function SettingsPage() {
   const { user, refresh } = useAuthStore();
@@ -25,6 +24,7 @@ export function SettingsPage() {
   const [aiWorkerURL, setAiWorkerURL] = useState('');
   const [ollamaURL, setOllamaURL] = useState('');
   const [ollamaModel, setOllamaModel] = useState('');
+  const [sampleInterval, setSampleInterval] = useState('2');
   const [rules, setRules] = useState<Record<string, FilterAction>>({});
   const [libraries, setLibraries] = useState<Library[]>([]);
   const [users, setUsers] = useState<AuthUser[]>([]);
@@ -65,6 +65,7 @@ export function SettingsPage() {
       setAiWorkerURL(s.settings.ai_worker_url || '');
       setOllamaURL(s.settings.ollama_url || '');
       setOllamaModel(s.settings.ollama_model || '');
+      setSampleInterval(s.settings.ai_sample_interval_sec || '2');
       setLibraries(libs.libraries);
       setRules(fp.rules || {});
       setWordlists(wl.terms || []);
@@ -127,6 +128,7 @@ export function SettingsPage() {
         ai_worker_url: aiWorkerURL,
         ollama_url: ollamaURL,
         ollama_model: ollamaModel,
+        ai_sample_interval_sec: sampleInterval,
       });
       await loadAll();
       flash('AI model, Ollama endpoint & TMDB settings saved.');
@@ -271,50 +273,24 @@ export function SettingsPage() {
         </div>
         {aiMode === 'none' && (
           <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-200">
-            Running in <strong>No AI (Transcript Only)</strong> mode. Only <strong>Profanity / Blasphemy</strong> auto-detection is enabled; visual categories are disabled to avoid false promises (manual Timestamp Editor still works for all categories).
+            Running in <strong>No AI (Transcript Only)</strong> mode. Only subtitle/text-based categories are auto-enabled; visual categories are disabled to avoid false promises (manual Timestamp Editor still works for all categories).
           </p>
         )}
-        <div className="space-y-2.5">
-          {FILTER_CATEGORIES.map((cat) => {
-            const enabled = availableCats.includes(cat.id);
-            return (
-              <div
-                key={cat.id}
-                className={`flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-zinc-200 pb-2.5 last:border-0 dark:border-zinc-800 ${
-                  enabled ? '' : 'opacity-55'
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-medium">{cat.label}</span>
-                  {!enabled && (
-                    <span className="rounded bg-zinc-200 px-1.5 py-0.5 text-[10px] uppercase text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-                      Requires AI
-                    </span>
-                  )}
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {ACTIONS.map((a) => (
-                    <button
-                      key={a}
-                      type="button"
-                      disabled={!enabled}
-                      onClick={() => setRules((prev) => ({ ...prev, [cat.id]: a }))}
-                      className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
-                        !enabled
-                          ? 'cursor-not-allowed border-zinc-300 bg-zinc-100 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-600'
-                          : rules[cat.id] === a
-                          ? 'border-indigo-500 bg-indigo-600 text-white'
-                          : 'border-zinc-300 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950'
-                      }`}
-                    >
-                      {ACTION_LABELS[a]}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            );
-          })}
-        </div>
+        <CategoryFilterEditor
+          rules={rules}
+          availableCats={availableCats}
+          onChange={(key, action) => {
+            setRules((prev) => {
+              const next = { ...prev };
+              if (action === null) {
+                delete next[key];
+              } else {
+                next[key] = action;
+              }
+              return next;
+            });
+          }}
+        />
       </section>
 
       {/* Quick Relogin PIN */}
@@ -425,7 +401,18 @@ export function SettingsPage() {
                   ))}
                 </div>
               )}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                <select
+                  value={sampleInterval}
+                  onChange={(e) => setSampleInterval(e.target.value)}
+                  title="AI Sampling Interval (with duplicate-frame skipping)"
+                  className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                >
+                  <option value="1">1s — Ultra-High Accuracy</option>
+                  <option value="2">2s — High Accuracy (Default)</option>
+                  <option value="3">3s — Balanced</option>
+                  <option value="5">5s — Fast / Low-Power CPU</option>
+                </select>
                 <input
                   type="text"
                   value={aiWorkerURL}

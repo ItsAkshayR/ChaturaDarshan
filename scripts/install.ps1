@@ -107,27 +107,26 @@ function Configure-OllamaHost($model) {
 Write-Host @"
 Choose your ChaturaDarshan setup mode:
 
-  1) High-End AI Mode  [All 8 categories — Highest Accuracy]
-     * Model:      qwen2.5vl:7b (2s + scene-cut sampling)
+  1) High-End AI Mode  [All 12 categories & 75+ sub-categories — Highest Accuracy]
+     * Model:      qwen2.5vl:7b (2s low-res chunk sampling + 2-step sub-category check)
      * Min Specs:  16 GB+ RAM | 8 GB+ GPU VRAM (NVIDIA/AMD) | ~10 GB disk
-     * Advantages: Best accuracy for Romance/Intimacy, Nudity, Violence, Gore,
-                   Horror/Jumpscares, Substance Use, Flashing Lights & Profanity.
+     * Advantages: Best accuracy across all 12 categories & sub-categories. Works even without subtitles.
      * Trade-offs: Large model download (~5-6 GB) and higher RAM/GPU usage during analysis
                    (model is automatically unloaded when idle so playback stays fast).
 
-  2) Low-End Accurate AI Mode  [All 8 categories — Balanced]
-     * Model:      qwen2.5vl:3b (4s + scene-cut sampling)
+  2) Low-End Accurate AI Mode  [All 12 categories & 75+ sub-categories — Balanced]
+     * Model:      qwen2.5vl:3b (3s low-res chunk sampling + 2-step sub-category check)
      * Min Specs:  8 GB RAM | 4-6 GB VRAM optional (CPU works) | ~4 GB disk
-     * Advantages: Detects all 8 categories automatically on modest hardware.
-     * Trade-offs: Slightly lower accuracy on subtle scenes; slower on CPU-only hosts.
+     * Advantages: Detects all 12 categories automatically on modest hardware, even without subtitles.
+     * Trade-offs: Slightly lower accuracy on subtle sub-categories; slower on CPU-only hosts.
 
-  3) No AI Mode (Transcript / Subtitle Only)  [1 auto-filter category]
+  3) No AI Mode (Transcript / Subtitle Only)  [Subtitle/Text categories only]
      * Model:      None (server only — no ai-worker, no Ollama)
      * Min Specs:  1 GB RAM | 1-2 CPU cores | < 300 MB disk
      * Advantages: Instant install, tiny footprint, zero AI overhead.
-     * Trade-offs: ONLY Profanity/Blasphemy auto-detection (via subtitles) is enabled.
-                   Visual categories are DISABLED in onboarding & settings so no false
-                   promises are made (manual Timestamp Editor still works for all 8).
+     * Trade-offs: ONLY subtitle/text-based filtering is auto-enabled. Visual categories
+                   are DISABLED in onboarding & settings so no false promises are made
+                   (manual Timestamp Editor still works for all 12 categories).
 "@
 
 $choice = Read-Host "Enter choice [1/2/3] (default: 2)"
@@ -139,7 +138,7 @@ $aiMode = "none"
 $aiWorkerUrl = ""
 $script:ollamaUrl = ""
 $ollamaModel = "qwen2.5vl:3b"
-$sampleInterval = "4"
+$sampleInterval = "3"
 $profiles = @()
 
 switch ($choice) {
@@ -155,7 +154,7 @@ switch ($choice) {
         $aiMode = "low"
         $aiWorkerUrl = "http://ai-worker:8000"
         $ollamaModel = "qwen2.5vl:3b"
-        $sampleInterval = "4"
+        $sampleInterval = "3"
         $profiles = @("--profile", "ai")
         Configure-OllamaHost $ollamaModel
     }

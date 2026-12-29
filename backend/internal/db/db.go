@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -57,7 +58,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS user_filter_rules (
 	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 	category TEXT NOT NULL,
-	action TEXT NOT NULL CHECK(action IN ('allow', 'mute', 'blackout', 'blackout_mute', 'skip')) DEFAULT 'allow',
+	action TEXT NOT NULL CHECK(action IN ('allow', 'mute', 'blur', 'blur_mute', 'blackout', 'blackout_mute', 'skip')) DEFAULT 'allow',
 	updated_at TEXT NOT NULL DEFAULT (datetime('now')),
 	PRIMARY KEY (user_id, category)
 );
@@ -193,9 +194,32 @@ INSERT OR IGNORE INTO app_settings (key, value) VALUES ('tmdb_api_key', '');
 INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ai_worker_url', '');
 INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ollama_url', '');
 INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ollama_model', '');
+INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ai_sample_interval_sec', '2');
 `
 	if _, err := conn.Exec(schema); err != nil {
 		return err
+	}
+
+	// Safely upgrade existing user_filter_rules tables that predate blur / blur_mute actions.
+	var tableSQL string
+	if err := conn.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='user_filter_rules'`).Scan(&tableSQL); err == nil {
+		if tableSQL != "" && !strings.Contains(tableSQL, "'blur'") {
+			_, _ = conn.Exec(`
+				PRAGMA foreign_keys=OFF;
+				CREATE TABLE user_filter_rules_new (
+					user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+					category TEXT NOT NULL,
+					action TEXT NOT NULL CHECK(action IN ('allow', 'mute', 'blur', 'blur_mute', 'blackout', 'blackout_mute', 'skip')) DEFAULT 'allow',
+					updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+					PRIMARY KEY (user_id, category)
+				);
+				INSERT INTO user_filter_rules_new (user_id, category, action, updated_at)
+				SELECT user_id, category, action, updated_at FROM user_filter_rules;
+				DROP TABLE user_filter_rules;
+				ALTER TABLE user_filter_rules_new RENAME TO user_filter_rules;
+				PRAGMA foreign_keys=ON;
+			`)
+		}
 	}
 	return nil
 }
