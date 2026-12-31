@@ -3,6 +3,9 @@
 
 $ErrorActionPreference = "Stop"
 
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Set-Location $RepoRoot
+
 Write-Host "================================================================" -ForegroundColor Cyan
 Write-Host "  ChaturaDarshan — Docker Installation Wizard" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
