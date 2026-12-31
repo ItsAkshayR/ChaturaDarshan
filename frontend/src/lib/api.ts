@@ -120,6 +120,15 @@ export interface FilterSegment {
   note: string;
 }
 
+export interface AnalysisStats {
+  engine: string;
+  grid_size?: number;
+  duration_sec?: number;
+  total_segments: number;
+  categories: Record<string, number>;
+  subcategories?: Record<string, number>;
+}
+
 export interface FilterManifest {
   schema_version: string;
   media: {
@@ -133,6 +142,7 @@ export interface FilterManifest {
   generated_at: string;
   updated_at: string;
   segments: FilterSegment[];
+  analysis_stats?: AnalysisStats;
 }
 
 export interface TorrentSnapshot {
@@ -160,6 +170,8 @@ export interface JobRow {
   title: string;
   status: string;
   progress_pct: number;
+  stage?: string;
+  stats?: AnalysisStats;
   error_msg: string;
   updated_at: string;
 }

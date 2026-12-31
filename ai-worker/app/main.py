@@ -66,7 +66,8 @@ def health(
 
 @app.get("/progress/{job_id}")
 def progress(job_id: str):
-    return {"job_id": job_id, "progress_pct": get_job_progress(job_id)}
+    info = get_job_progress(job_id)
+    return {"job_id": job_id, "progress_pct": info["progress_pct"], "stage": info["stage"]}
 
 
 @app.post("/cancel/{job_id}")

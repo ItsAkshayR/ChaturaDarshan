@@ -1,6 +1,26 @@
 import { ChangeEvent, FormEvent, useEffect, useState } from 'react';
-import { Download, Upload, Pause, Play, Trash2, Link2, Sparkles, XCircle, RotateCcw } from 'lucide-react';
-import { api, formatBytes, JobRow, TorrentSnapshot } from '../lib/api';
+import {
+  Download,
+  Upload,
+  Pause,
+  Play,
+  Trash2,
+  Link2,
+  Sparkles,
+  XCircle,
+  RotateCcw,
+  Cpu,
+  ChevronDown,
+  ChevronRight,
+} from 'lucide-react';
+import {
+  api,
+  formatBytes,
+  getCategoryLabel,
+  getSubcategoryLabel,
+  JobRow,
+  TorrentSnapshot,
+} from '../lib/api';
 import { useAuthStore } from '../store/auth';
 import { useToastStore } from '../store/toast';
 
@@ -20,6 +40,7 @@ export function DownloadsPage() {
 
   const [torrents, setTorrents] = useState<TorrentSnapshot[]>([]);
   const [jobs, setJobs] = useState<JobRow[]>([]);
+  const [expandedJobStats, setExpandedJobStats] = useState<Record<string, boolean>>({});
   const [seedingPolicy, setSeedingPolicy] = useState('until_complete');
   const [magnet, setMagnet] = useState('');
   const [error, setError] = useState('');
@@ -247,50 +268,142 @@ export function DownloadsPage() {
           {jobs.length === 0 ? (
             <div className="p-4 text-xs text-zinc-500">No filter analysis jobs queued yet.</div>
           ) : (
-            jobs.map((j) => (
-              <div key={j.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs">
-                <div className="min-w-0">
-                  <span className="font-medium">{j.title || j.media_file_id}</span>
-                  {j.error_msg && <span className="ml-2 text-[11px] text-zinc-500">({j.error_msg})</span>}
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <span className="font-mono text-zinc-500">{j.progress_pct}%</span>
-                  <span
-                    className={`rounded-full px-2 py-0.5 uppercase ${
-                      j.status === 'completed'
-                        ? 'bg-emerald-500/15 text-emerald-400'
-                        : j.status === 'failed'
-                        ? 'bg-red-500/15 text-red-400'
-                        : j.status === 'canceled'
-                        ? 'bg-amber-500/15 text-amber-400'
-                        : 'bg-indigo-500/15 text-indigo-400'
-                    }`}
-                  >
-                    {j.status}
-                  </span>
-                  {isAdmin && (j.status === 'queued' || j.status === 'running') && (
-                    <button
-                      onClick={() => void onCancelJob(j.id)}
-                      title="Kill / Cancel job"
-                      className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] font-medium text-red-400 hover:bg-red-500/20"
-                    >
-                      <XCircle className="h-3.5 w-3.5" />
-                      Kill
-                    </button>
+            jobs.map((j) => {
+              const pctText =
+                j.status === 'completed'
+                  ? '100%'
+                  : `${Number(j.progress_pct || 0).toFixed(j.status === 'running' ? 2 : 0)}%`;
+              const barColor =
+                j.status === 'completed'
+                  ? 'bg-emerald-500'
+                  : j.status === 'failed'
+                  ? 'bg-red-500'
+                  : j.status === 'canceled'
+                  ? 'bg-amber-500'
+                  : 'bg-indigo-500';
+              const statsOpen = !!expandedJobStats[j.id];
+              const catEntries = j.stats ? Object.entries(j.stats.categories || {}) : [];
+              const subEntries = j.stats ? Object.entries(j.stats.subcategories || {}) : [];
+              return (
+                <div key={j.id} className="space-y-2 px-4 py-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium">{j.title || j.media_file_id}</span>
+                        {j.stage && j.status === 'running' && (
+                          <span className="text-[11px] text-indigo-400">· {j.stage}</span>
+                        )}
+                      </div>
+                      {j.error_msg && <div className="mt-0.5 text-[11px] text-red-400">({j.error_msg})</div>}
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <span className="font-mono text-zinc-500">{pctText}</span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 uppercase ${
+                          j.status === 'completed'
+                            ? 'bg-emerald-500/15 text-emerald-400'
+                            : j.status === 'failed'
+                            ? 'bg-red-500/15 text-red-400'
+                            : j.status === 'canceled'
+                            ? 'bg-amber-500/15 text-amber-400'
+                            : 'bg-indigo-500/15 text-indigo-400'
+                        }`}
+                      >
+                        {j.status}
+                      </span>
+                      {isAdmin && (j.status === 'queued' || j.status === 'running') && (
+                        <button
+                          onClick={() => void onCancelJob(j.id)}
+                          title="Kill / Cancel job"
+                          className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] font-medium text-red-400 hover:bg-red-500/20"
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          Kill
+                        </button>
+                      )}
+                      {isAdmin && j.media_file_id && (j.status === 'completed' || j.status === 'failed' || j.status === 'canceled') && (
+                        <button
+                          onClick={() => void onRestartJob(j.id)}
+                          title="Restart scene filtering job"
+                          className="inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-1 text-[11px] font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 text-indigo-400" />
+                          Restart
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Visual Progress Line */}
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
+                    <div
+                      className={`h-full rounded-full transition-all duration-500 ${barColor}`}
+                      style={{ width: `${Math.min(100, Math.max(0, Number(j.progress_pct || 0)))}%` }}
+                    />
+                  </div>
+
+                  {/* Collapsible AI Brain & 12-Category / Sub-Category Comparison Box */}
+                  {j.stats && (
+                    <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-950/50">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedJobStats((prev) => ({ ...prev, [j.id]: !prev[j.id] }))
+                        }
+                        className="flex w-full items-center justify-between px-3 py-1.5 text-[11px] font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200"
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          {statsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                          <Cpu className="h-3.5 w-3.5 text-indigo-400" />
+                          AI Brain: <strong className="text-zinc-900 dark:text-zinc-100">{j.stats.engine}</strong>
+                          <span className="text-zinc-500">
+                            · {j.stats.total_segments} scene(s)
+                            {j.stats.duration_sec ? ` · ${j.stats.duration_sec}s` : ''}
+                          </span>
+                        </span>
+                        <span>{statsOpen ? 'Hide' : 'Compare Stats'}</span>
+                      </button>
+                      {statsOpen && (
+                        <div className="space-y-2 border-t border-zinc-200 px-3 py-2 text-[11px] dark:border-zinc-800">
+                          {catEntries.length === 0 ? (
+                            <div className="text-zinc-500">No flagged scenes detected across the 12 categories.</div>
+                          ) : (
+                            <>
+                              <div className="flex flex-wrap gap-1.5">
+                                {catEntries.map(([catId, count]) => (
+                                  <span
+                                    key={catId}
+                                    className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 font-medium text-indigo-400"
+                                  >
+                                    {getCategoryLabel(catId)}: {count}
+                                  </span>
+                                ))}
+                              </div>
+                              {subEntries.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {subEntries.map(([dotted, count]) => {
+                                    const [catId, subId] = dotted.split('.', 2);
+                                    const label = getSubcategoryLabel(catId, subId) || subId;
+                                    return (
+                                      <span
+                                        key={dotted}
+                                        className="rounded bg-zinc-200 px-2 py-0.5 text-[10px] text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                                      >
+                                        {label}: {count}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   )}
-                  {isAdmin && j.media_file_id && (j.status === 'completed' || j.status === 'failed' || j.status === 'canceled') && (
-                    <button
-                      onClick={() => void onRestartJob(j.id)}
-                      title="Restart scene filtering job"
-                      className="inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-1 text-[11px] font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5 text-indigo-400" />
-                      Restart
-                    </button>
-                  )}
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </section>

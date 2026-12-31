@@ -1403,7 +1403,7 @@ func (s *Server) handleDeleteWordlist(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.QueryContext(r.Context(), `
-		SELECT j.id, j.type, COALESCE(j.media_file_id, ''), j.status, j.progress_pct, j.error_msg, j.updated_at, COALESCE(mi.title, '')
+		SELECT j.id, j.type, COALESCE(j.media_file_id, ''), j.status, j.progress_pct, COALESCE(j.stage, ''), COALESCE(j.stats_json, ''), j.error_msg, j.updated_at, COALESCE(mi.title, '')
 		FROM jobs j
 		LEFT JOIN media_files mf ON mf.id = j.media_file_id
 		LEFT JOIN media_items mi ON mi.id = mf.media_item_id
@@ -1416,19 +1416,28 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	type jobRow struct {
-		ID          string `json:"id"`
-		Type        string `json:"type"`
-		MediaFileID string `json:"media_file_id"`
-		Title       string `json:"title"`
-		Status      string `json:"status"`
-		ProgressPct int    `json:"progress_pct"`
-		ErrorMsg    string `json:"error_msg"`
-		UpdatedAt   string `json:"updated_at"`
+		ID          string                `json:"id"`
+		Type        string                `json:"type"`
+		MediaFileID string                `json:"media_file_id"`
+		Title       string                `json:"title"`
+		Status      string                `json:"status"`
+		ProgressPct float64               `json:"progress_pct"`
+		Stage       string                `json:"stage"`
+		Stats       *filter.AnalysisStats `json:"stats,omitempty"`
+		ErrorMsg    string                `json:"error_msg"`
+		UpdatedAt   string                `json:"updated_at"`
 	}
 	out := []jobRow{}
 	for rows.Next() {
 		var jr jobRow
-		if err := rows.Scan(&jr.ID, &jr.Type, &jr.MediaFileID, &jr.Status, &jr.ProgressPct, &jr.ErrorMsg, &jr.UpdatedAt, &jr.Title); err == nil {
+		var statsRaw string
+		if err := rows.Scan(&jr.ID, &jr.Type, &jr.MediaFileID, &jr.Status, &jr.ProgressPct, &jr.Stage, &statsRaw, &jr.ErrorMsg, &jr.UpdatedAt, &jr.Title); err == nil {
+			if statsRaw != "" {
+				var st filter.AnalysisStats
+				if json.Unmarshal([]byte(statsRaw), &st) == nil {
+					jr.Stats = &st
+				}
+			}
 			out = append(out, jr)
 		}
 	}

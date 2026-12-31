@@ -5,6 +5,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from io import BytesIO
@@ -13,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from .onnx_filter import onnx_model_status, score_frame
+from .onnx_filter import ensure_onnx_loaded, onnx_model_status, score_frame
 
 TAXONOMY_PATH = Path(__file__).with_name("taxonomy.json")
 with TAXONOMY_PATH.open("r", encoding="utf-8") as _tf:
@@ -30,20 +31,23 @@ _pull_lock = threading.Lock()
 _pulling_models: set[str] = set()
 
 _progress_lock = threading.Lock()
-_job_progress: dict[str, int] = {}
+_job_progress: dict[str, tuple[float, str]] = {}
 _canceled_jobs: set[str] = set()
 
 
-def set_job_progress(job_id: str, pct: int) -> None:
+def set_job_progress(job_id: str, pct: float, stage: str = "") -> None:
     if not job_id:
         return
     with _progress_lock:
-        _job_progress[job_id] = max(0, min(100, int(pct)))
+        cur_pct, cur_stage = _job_progress.get(job_id, (0.0, ""))
+        new_pct = max(0.0, min(100.0, round(float(pct), 2)))
+        _job_progress[job_id] = (max(cur_pct, new_pct), stage or cur_stage)
 
 
-def get_job_progress(job_id: str) -> int:
+def get_job_progress(job_id: str) -> dict[str, Any]:
     with _progress_lock:
-        return _job_progress.get(job_id, 0)
+        pct, stage = _job_progress.get(job_id, (0.0, ""))
+        return {"progress_pct": round(pct, 2), "stage": stage}
 
 
 def cancel_job(job_id: str) -> None:
@@ -139,33 +143,46 @@ def ensure_ollama_model(ollama_url: str, model: str) -> None:
             _pulling_models.discard(model)
 
 
-def detect_flashing_lights(video_path: str, threshold: float = 45.0) -> list[dict[str, Any]]:
+def detect_flashing_lights(
+    video_path: str,
+    threshold: float = 45.0,
+    job_id: str = "",
+    runtime_ms: int = 0,
+) -> list[dict[str, Any]]:
     """Uses FFmpeg signalstats metadata to detect rapid luminance swings (strobe/flashing lights)."""
+    set_job_progress(job_id, 12.0, "Scanning flashing lights...")
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-i", video_path,
         "-vf", "scale=160:-1,fps=4,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
         "-f", "null", "-",
     ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
-    except Exception:
-        return []
-
     samples: list[tuple[float, float]] = []
     cur_t = 0.0
-    for line in proc.stdout.splitlines():
-        if "pts_time:" in line:
-            try:
-                cur_t = float(line.split("pts_time:")[1].strip().split()[0])
-            except Exception:
-                pass
-        elif "lavfi.signalstats.YAVG=" in line:
-            try:
-                yavg = float(line.split("=")[1].strip())
-                samples.append((cur_t, yavg))
-            except Exception:
-                pass
+    total_sec = max(1.0, runtime_ms / 1000.0) if runtime_ms > 0 else 0.0
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if is_job_canceled(job_id):
+                proc.terminate()
+                break
+            if "pts_time:" in line:
+                try:
+                    cur_t = float(line.split("pts_time:")[1].strip().split()[0])
+                    if total_sec > 0:
+                        set_job_progress(job_id, 12.0 + min(1.0, cur_t / total_sec) * 10.0, "Scanning flashing lights...")
+                except Exception:
+                    pass
+            elif "lavfi.signalstats.YAVG=" in line:
+                try:
+                    yavg = float(line.split("=")[1].strip())
+                    samples.append((cur_t, yavg))
+                except Exception:
+                    pass
+        proc.wait(timeout=30)
+    except Exception:
+        return []
 
     flash_hits: list[int] = []
     for i in range(1, len(samples)):
@@ -274,7 +291,10 @@ def _extract_candidate_frames(
     tmp_dir: str,
     interval_sec: int,
     scene_threshold: float,
+    job_id: str = "",
+    runtime_ms: int = 0,
 ) -> tuple[list[Path], list[float]]:
+    set_job_progress(job_id, 22.0, "Extracting key frames...")
     out_pat = os.path.join(tmp_dir, "chunk_%06d.jpg")
     if scene_threshold > 0:
         vf = (
@@ -297,13 +317,22 @@ def _extract_candidate_frames(
         "-q:v", "6",
         out_pat,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900, check=False)
     pts_times: list[float] = []
-    for line in proc.stderr.splitlines():
+    total_sec = max(1.0, runtime_ms / 1000.0) if runtime_ms > 0 else 0.0
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    assert proc.stderr is not None
+    for line in proc.stderr:
+        if is_job_canceled(job_id):
+            proc.terminate()
+            break
         if "pts_time:" in line:
             m = re.search(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)", line)
             if m:
-                pts_times.append(float(m.group(1)))
+                t_sec = float(m.group(1))
+                pts_times.append(t_sec)
+                if total_sec > 0:
+                    set_job_progress(job_id, 22.0 + min(1.0, t_sec / total_sec) * 14.0, "Extracting key frames...")
+    proc.wait(timeout=30)
     frames = sorted(Path(tmp_dir).glob("chunk_*.jpg"))
     return frames, pts_times
 
@@ -460,6 +489,7 @@ def classify_visual_frames(
     scene_threshold: float = 0.22,
     min_confidence: float = 0.65,
     job_id: str = "",
+    runtime_ms: int = 0,
 ) -> list[dict[str, Any]]:
     grid_size = max(1, min(3, int(grid_size)))
     vlm_provider = "external" if (ai_engine == "external" or (ai_engine == "hybrid" and external_url)) else "ollama"
@@ -474,27 +504,28 @@ def classify_visual_frames(
         needs_vlm = False
 
     if needs_vlm and vlm_provider == "ollama":
-        set_job_progress(job_id, 26)
+        set_job_progress(job_id, 21.0, f"Checking Ollama model ({ollama_model})...")
         ensure_ollama_model(ollama_url, ollama_model)
-        set_job_progress(job_id, 28)
 
     segments: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="cd-ai-") as tmp:
-        frames, pts_times = _extract_candidate_frames(video_path, tmp, interval_sec, scene_threshold)
+        frames, pts_times = _extract_candidate_frames(video_path, tmp, interval_sec, scene_threshold, job_id=job_id, runtime_ms=runtime_ms)
         total_frames = max(1, len(frames))
-        set_job_progress(job_id, 30)
+        set_job_progress(job_id, 36.0, f"Extracted {len(frames)} frames")
 
         candidate_indices: list[int] = list(range(len(frames)))
 
         if ai_engine in ("onnx", "hybrid"):
+            ensure_onnx_loaded(progress_cb=lambda msg: set_job_progress(job_id, 36.2, msg))
             prefilter_thresh = max(0.35, min_confidence - 0.25)
             suspicious_indices: list[int] = []
             onnx_failed = False
+            pct_end = 96.0 if ai_engine == "onnx" else 60.0
             for idx, frame in enumerate(frames):
                 if is_job_canceled(job_id):
                     break
-                pct_end = 94 if ai_engine == "onnx" else 55
-                set_job_progress(job_id, 30 + int(((idx + 1) / total_frames) * (pct_end - 30)))
+                pct = 36.5 + ((idx + 1) / total_frames) * (pct_end - 36.5)
+                set_job_progress(job_id, pct, f"ONNX CLIP scoring frame {idx + 1}/{total_frames}")
                 try:
                     res = score_frame(frame)
                 except Exception:
@@ -525,14 +556,16 @@ def classify_visual_frames(
         batch_cap = grid_size * grid_size
         batches = [candidate_indices[i : i + batch_cap] for i in range(0, len(candidate_indices), batch_cap)]
         total_batches = max(1, len(batches))
-        start_pct = 55 if ai_engine == "hybrid" else 30
+        start_pct = 60.0 if ai_engine == "hybrid" else 36.5
+        grid_label = f"{grid_size}x{grid_size}" if grid_size > 1 else "1x1"
 
         try:
             with httpx.Client(timeout=90.0) as client:
                 for b_idx, batch_idxs in enumerate(batches):
                     if is_job_canceled(job_id):
                         break
-                    set_job_progress(job_id, start_pct + int(((b_idx + 1) / total_batches) * (95 - start_pct)))
+                    pct = start_pct + ((b_idx + 1) / total_batches) * (96.0 - start_pct)
+                    set_job_progress(job_id, pct, f"VLM ({vlm_provider}, {grid_label} grid) batch {b_idx + 1}/{total_batches}")
                     batch_paths = [frames[i] for i in batch_idxs]
                     grid_b64 = _build_grid_image_b64(batch_paths, grid_size)
 
@@ -624,6 +657,7 @@ def analyze_video(
     external_api_key: str = "",
     external_api_model: str = "",
 ) -> dict[str, Any]:
+    started = time.monotonic()
     flash_thresh = flash_threshold if flash_threshold > 0 else float(os.getenv("FLASH_DELTA_THRESHOLD", "45"))
     effective_url = (ollama_url or os.getenv("OLLAMA_URL", "")).strip()
     effective_model = (ollama_model or os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b")).strip()
@@ -647,9 +681,10 @@ def analyze_video(
             engine = "none"
 
     try:
-        set_job_progress(job_id, 25)
+        set_job_progress(job_id, 11.0, "Initializing analysis...")
         segments: list[dict[str, Any]] = []
-        segments.extend(detect_flashing_lights(video_path, flash_thresh))
+        segments.extend(detect_flashing_lights(video_path, flash_thresh, job_id=job_id, runtime_ms=runtime_ms))
+        set_job_progress(job_id, 21.0, "Scanning sidecar subtitles...")
         segments.extend(scan_sidecar_subtitles(video_path, wordlist))
         if engine in ("onnx", "hybrid", "ollama", "external"):
             segments.extend(
@@ -666,13 +701,37 @@ def analyze_video(
                     scene_threshold=eff_scene,
                     min_confidence=min_confidence_clamp(min_conf),
                     job_id=job_id,
+                    runtime_ms=runtime_ms,
                 )
             )
 
-        set_job_progress(job_id, 98)
+        set_job_progress(job_id, 98.0, "Merging & finalizing manifest...")
         segments = merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         status = "local_ai_analyzed" if (segments or engine != "none") else "generated_skeleton"
+
+        cat_counts: dict[str, int] = {}
+        sub_counts: dict[str, int] = {}
+        for s in segments:
+            c = s.get("category", "")
+            if c:
+                cat_counts[c] = cat_counts.get(c, 0) + 1
+            sub = s.get("subcategory", "")
+            if c and sub:
+                k = f"{c}.{sub}"
+                sub_counts[k] = sub_counts.get(k, 0) + 1
+
+        if engine == "onnx":
+            engine_label = "ONNX CLIP (CPU)"
+        elif engine == "hybrid":
+            vlm_name = ext_model if ext_url else effective_model
+            engine_label = f"Hybrid (ONNX + {eff_grid}x{eff_grid} {vlm_name})"
+        elif engine == "external":
+            engine_label = f"External ({eff_grid}x{eff_grid} {ext_model})"
+        elif engine == "ollama":
+            engine_label = f"Ollama ({eff_grid}x{eff_grid} {effective_model})"
+        else:
+            engine_label = "No AI (subtitles + flash)"
 
         return {
             "schema_version": "2.0",
@@ -686,6 +745,14 @@ def analyze_video(
             "generated_at": now,
             "updated_at": now,
             "segments": segments,
+            "analysis_stats": {
+                "engine": engine_label,
+                "grid_size": eff_grid if engine in ("hybrid", "ollama", "external") else 0,
+                "duration_sec": round(time.monotonic() - started, 1),
+                "total_segments": len(segments),
+                "categories": cat_counts,
+                "subcategories": sub_counts,
+            },
         }
     finally:
         clear_job_progress(job_id)

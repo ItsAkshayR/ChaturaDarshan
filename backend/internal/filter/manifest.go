@@ -116,14 +116,25 @@ type Segment struct {
 	Note        string  `json:"note"`
 }
 
+// AnalysisStats records which AI engine ran and how many scenes were flagged per category/sub-category.
+type AnalysisStats struct {
+	Engine        string         `json:"engine"`
+	GridSize      int            `json:"grid_size,omitempty"`
+	DurationSec   float64        `json:"duration_sec,omitempty"`
+	TotalSegments int            `json:"total_segments"`
+	Categories    map[string]int `json:"categories"`
+	Subcategories map[string]int `json:"subcategories,omitempty"`
+}
+
 // Manifest is the portable .filter.json schema stored 1:1 alongside each video file.
 type Manifest struct {
-	SchemaVersion string        `json:"schema_version"`
-	Media         ManifestMedia `json:"media"`
-	Status        string        `json:"status"` // generated_skeleton | subtitle_scanned | local_ai_analyzed | edited | verified
-	GeneratedAt   string        `json:"generated_at"`
-	UpdatedAt     string        `json:"updated_at"`
-	Segments      []Segment     `json:"segments"`
+	SchemaVersion string         `json:"schema_version"`
+	Media         ManifestMedia  `json:"media"`
+	Status        string         `json:"status"` // generated_skeleton | subtitle_scanned | local_ai_analyzed | edited | verified
+	GeneratedAt   string         `json:"generated_at"`
+	UpdatedAt     string         `json:"updated_at"`
+	Segments      []Segment      `json:"segments"`
+	AnalysisStats *AnalysisStats `json:"analysis_stats,omitempty"`
 }
 
 // ReadManifest reads and parses a .filter.json file from disk.
@@ -382,7 +393,11 @@ func (r *JobRunner) loop() {
 }
 
 func (r *JobRunner) aiWorkerURL() string {
-	if os.Getenv("CD_AI_MODE") == "none" {
+	engine := strings.ToLower(r.aiSetting("ai_engine"))
+	if engine == "none" {
+		return ""
+	}
+	if engine == "" && os.Getenv("CD_AI_MODE") == "none" {
 		return ""
 	}
 	var v string
@@ -392,6 +407,29 @@ func (r *JobRunner) aiWorkerURL() string {
 		return v
 	}
 	return r.defaultURL
+}
+
+func buildManifestStats(engine string, gridSize int, durationSec float64, m *Manifest) *AnalysisStats {
+	cats := map[string]int{}
+	subs := map[string]int{}
+	segs := []Segment{}
+	if m != nil {
+		segs = m.Segments
+	}
+	for _, s := range segs {
+		cats[s.Category]++
+		if s.Subcategory != "" {
+			subs[s.Category+"."+s.Subcategory]++
+		}
+	}
+	return &AnalysisStats{
+		Engine:        engine,
+		GridSize:      gridSize,
+		DurationSec:   durationSec,
+		TotalSegments: len(segs),
+		Categories:    cats,
+		Subcategories: subs,
+	}
 }
 
 func (r *JobRunner) processJob(jobID string) {
@@ -414,7 +452,8 @@ func (r *JobRunner) processJob(jobID string) {
 		r.mu.Unlock()
 	}()
 
-	_, _ = r.db.Exec(`UPDATE jobs SET status = 'running', progress_pct = 10, updated_at = datetime('now') WHERE id = ?`, jobID)
+	startedAt := time.Now()
+	_, _ = r.db.Exec(`UPDATE jobs SET status = 'running', progress_pct = 5, stage = 'Preparing media...', updated_at = datetime('now') WHERE id = ?`, jobID)
 	_, _ = r.db.Exec(`UPDATE media_files SET filter_status = 'analyzing' WHERE id = ?`, fileID)
 
 	var (
@@ -450,33 +489,48 @@ func (r *JobRunner) processJob(jobID string) {
 
 	// 1. Try Local AI Worker microservice if configured
 	if workerURL := r.aiWorkerURL(); workerURL != "" {
-		_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 25, updated_at = datetime('now') WHERE id = ?`, jobID)
+		_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 10, stage = 'Starting AI worker...', updated_at = datetime('now') WHERE id = ?`, jobID)
 		manifest, err := r.callAIWorker(jobCtx, jobID, workerURL, filePath, filterPath, title, fileHash, runtimeMS, terms)
 		if jobCtx.Err() == context.Canceled {
 			return
 		}
 		if err == nil && manifest != nil {
+			if manifest.AnalysisStats == nil {
+				eng := r.aiSetting("ai_engine")
+				if eng == "" {
+					eng = "ollama"
+				}
+				gs, _ := strconv.Atoi(r.aiSetting("ai_grid_size"))
+				manifest.AnalysisStats = buildManifestStats(eng, gs, time.Since(startedAt).Seconds(), manifest)
+			}
 			if err := WriteManifest(filterPath, manifest); err != nil {
 				r.failJob(jobID, fileID, fmt.Sprintf("write manifest: %v", err))
 				return
 			}
-			r.completeJob(jobID, fileID, filterPath)
+			r.completeJob(jobID, fileID, filterPath, manifest)
 			return
 		}
 		log.Printf("ai-worker unavailable (%v); falling back to built-in scanner for %s", err, filePath)
 	}
 
-	// 2. Built-in fallback: scan sidecar subtitle tracks if present + emit valid .filter.json
-	_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 65, updated_at = datetime('now') WHERE id = ?`, jobID)
+	// 2. Built-in fallback (No-AI mode or worker offline): scan sidecar subtitle tracks + emit valid .filter.json
+	_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 35, stage = 'Scanning subtitles & wordlist (No-AI)...', updated_at = datetime('now') WHERE id = ?`, jobID)
 	var subs []media.SubtitleTrack
 	_ = json.Unmarshal([]byte(subJSON), &subs)
 
 	var segments []Segment
-	for _, st := range subs {
+	totalSubs := len(subs)
+	for idx, st := range subs {
 		if st.External && st.Path != "" {
 			segments = append(segments, ScanSubtitleFile(st.Path, terms, 150, 200)...)
 		}
+		if totalSubs > 0 {
+			pct := 35.0 + (float64(idx+1)/float64(totalSubs))*45.0
+			_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = ?, updated_at = datetime('now') WHERE id = ? AND status = 'running'`, pct, jobID)
+		}
 	}
+	_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 85, stage = 'Writing .filter.json manifest...', updated_at = datetime('now') WHERE id = ? AND status = 'running'`, jobID)
+
 	status := "generated_skeleton"
 	if len(segments) > 0 {
 		status = "subtitle_scanned"
@@ -492,11 +546,12 @@ func (r *JobRunner) processJob(jobID string) {
 		Status:   status,
 		Segments: segments,
 	}
+	manifest.AnalysisStats = buildManifestStats("none (subtitles only)", 0, time.Since(startedAt).Seconds(), manifest)
 	if err := WriteManifest(filterPath, manifest); err != nil {
 		r.failJob(jobID, fileID, fmt.Sprintf("write manifest: %v", err))
 		return
 	}
-	r.completeJob(jobID, fileID, filterPath)
+	r.completeJob(jobID, fileID, filterPath, manifest)
 }
 
 func (r *JobRunner) aiSetting(key string) string {
@@ -548,13 +603,15 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath
 		return nil, err
 	}
 
-	// Poll ai-worker /progress/{jobID} every 2s so the UI updates live instead of sitting at 25%.
+	// Poll ai-worker /progress/{jobID} every 1.5s with fractional progress & heartbeat
 	pollStop := make(chan struct{})
 	defer close(pollStop)
 	go func() {
 		client := &http.Client{Timeout: 3 * time.Second}
-		ticker := time.NewTicker(2 * time.Second)
+		ticker := time.NewTicker(1500 * time.Millisecond)
 		defer ticker.Stop()
+		lastPct := 10.0
+		lastStage := ""
 		for {
 			select {
 			case <-ctx.Done():
@@ -567,10 +624,28 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath
 					continue
 				}
 				var p struct {
-					ProgressPct int `json:"progress_pct"`
+					ProgressPct float64 `json:"progress_pct"`
+					Stage       string  `json:"stage"`
 				}
-				if err := json.NewDecoder(resp.Body).Decode(&p); err == nil && p.ProgressPct > 25 && p.ProgressPct < 100 {
-					_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = ?, updated_at = datetime('now') WHERE id = ? AND status = 'running'`, p.ProgressPct, jobID)
+				if err := json.NewDecoder(resp.Body).Decode(&p); err == nil {
+					nextPct := p.ProgressPct
+					if nextPct <= lastPct && lastPct < 98.5 {
+						// Tiny heartbeat so UI moves visibly even during long single-step operations
+						nextPct = lastPct + 0.01
+					}
+					if nextPct > 99.0 {
+						nextPct = 99.0
+					}
+					if nextPct > lastPct || (p.Stage != "" && p.Stage != lastStage) {
+						lastPct = nextPct
+						if p.Stage != "" {
+							lastStage = p.Stage
+						}
+						_, _ = r.db.Exec(
+							`UPDATE jobs SET progress_pct = ?, stage = ?, updated_at = datetime('now') WHERE id = ? AND status = 'running'`,
+							lastPct, lastStage, jobID,
+						)
+					}
 				}
 				_ = resp.Body.Close()
 			}
@@ -599,9 +674,15 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath
 	return &m, nil
 }
 
-func (r *JobRunner) completeJob(jobID, fileID, filterPath string) {
+func (r *JobRunner) completeJob(jobID, fileID, filterPath string, manifest *Manifest) {
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, _ = r.db.Exec(`UPDATE jobs SET status = 'completed', progress_pct = 100, updated_at = datetime('now') WHERE id = ?`, jobID)
+	statsJSON := ""
+	if manifest != nil && manifest.AnalysisStats != nil {
+		if b, err := json.Marshal(manifest.AnalysisStats); err == nil {
+			statsJSON = string(b)
+		}
+	}
+	_, _ = r.db.Exec(`UPDATE jobs SET status = 'completed', progress_pct = 100, stage = 'Completed', stats_json = ?, updated_at = datetime('now') WHERE id = ?`, statsJSON, jobID)
 	_, _ = r.db.Exec(`UPDATE media_files SET filter_json_path = ?, filter_status = 'present', filter_updated_at = ? WHERE id = ?`, filterPath, now, fileID)
 }
 

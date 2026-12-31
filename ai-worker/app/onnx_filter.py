@@ -85,24 +85,36 @@ _state: dict[str, Any] = {
 }
 
 
-def _download_if_missing() -> None:
+def _download_if_missing(progress_cb: Any = None) -> None:
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    for _, (rel, url) in FILES.items():
+    items = list(FILES.items())
+    for idx, (name, (rel, url)) in enumerate(items):
         dest = MODELS_DIR / rel
         if dest.is_file() and dest.stat().st_size > 1024:
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(".tmp")
+        if progress_cb:
+            progress_cb(f"Downloading ONNX {name} model ({idx + 1}/{len(items)})...")
         with httpx.Client(timeout=180.0, follow_redirects=True) as client:
             with client.stream("GET", url) as resp:
                 resp.raise_for_status()
+                total = int(resp.headers.get("Content-Length", "0") or 0)
+                done = 0
+                last_pct = -1
                 with open(tmp, "wb") as f:
                     for chunk in resp.iter_bytes(chunk_size=65536):
                         f.write(chunk)
+                        done += len(chunk)
+                        if progress_cb and total > 0:
+                            pct = int((done / total) * 100)
+                            if pct >= last_pct + 5:
+                                last_pct = pct
+                                progress_cb(f"Downloading ONNX {name} model ({pct}%)...")
         tmp.replace(dest)
 
 
-def ensure_onnx_loaded() -> tuple[bool, str]:
+def ensure_onnx_loaded(progress_cb: Any = None) -> tuple[bool, str]:
     if _state["loaded"]:
         return True, ""
     with _lock:
@@ -117,7 +129,7 @@ def ensure_onnx_loaded() -> tuple[bool, str]:
             return False, msg
 
         try:
-            _download_if_missing()
+            _download_if_missing(progress_cb=progress_cb)
             vision_path = str(MODELS_DIR / FILES["vision"][0])
             text_path = str(MODELS_DIR / FILES["text"][0])
             tok_path = str(MODELS_DIR / FILES["tokenizer"][0])

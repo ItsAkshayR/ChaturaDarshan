@@ -156,7 +156,9 @@ CREATE TABLE IF NOT EXISTS jobs (
 	type TEXT NOT NULL,
 	media_file_id TEXT REFERENCES media_files(id) ON DELETE SET NULL,
 	status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'completed', 'failed', 'canceled')) DEFAULT 'queued',
-	progress_pct INTEGER NOT NULL DEFAULT 0,
+	progress_pct REAL NOT NULL DEFAULT 0,
+	stage TEXT NOT NULL DEFAULT '',
+	stats_json TEXT NOT NULL DEFAULT '',
 	error_msg TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL DEFAULT (datetime('now')),
 	updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -245,5 +247,7 @@ INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ai_sample_interval_sec'
 			`)
 		}
 	}
+	_, _ = conn.Exec(`ALTER TABLE jobs ADD COLUMN stage TEXT NOT NULL DEFAULT ''`)
+	_, _ = conn.Exec(`ALTER TABLE jobs ADD COLUMN stats_json TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
