@@ -29,6 +29,9 @@ class AnalyzeRequest(BaseModel):
     ai_engine: str = ""
     grid_size: int = 0
     concurrency: int = 0
+    onnx_concurrency: int = 0
+    ollama_concurrency: int = 0
+    api_concurrency: int = 0
     extract_concurrency: int = 0
     scene_threshold: float = -1.0
     confidence_threshold: float = 0.0
@@ -95,6 +98,9 @@ def analyze(req: AnalyzeRequest):
         ai_engine=req.ai_engine,
         grid_size=req.grid_size,
         concurrency=req.concurrency,
+        onnx_concurrency=req.onnx_concurrency,
+        ollama_concurrency=req.ollama_concurrency,
+        api_concurrency=req.api_concurrency,
         extract_concurrency=req.extract_concurrency,
         scene_threshold=req.scene_threshold,
         confidence_threshold=req.confidence_threshold,

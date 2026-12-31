@@ -41,8 +41,12 @@ export function SettingsPage() {
   const [aiEngine, setAiEngine] = useState<'onnx' | 'hybrid' | 'ollama' | 'external' | 'none'>('ollama');
   const [gridSize, setGridSize] = useState<string>('3');
   const [aiConcurrency, setAiConcurrency] = useState<string>('2');
+  const [aiOnnxConcurrency, setAiOnnxConcurrency] = useState<string>('2');
+  const [aiOllamaConcurrency, setAiOllamaConcurrency] = useState<string>('1');
+  const [aiApiConcurrency, setAiApiConcurrency] = useState<string>('4');
   const [aiExtractConcurrency, setAiExtractConcurrency] = useState<string>('2');
   const [aiJobConcurrency, setAiJobConcurrency] = useState<string>('1');
+  const [subtitleJobConcurrency, setSubtitleJobConcurrency] = useState<string>('2');
   const [sceneThreshold, setSceneThreshold] = useState('0.22');
   const [confidenceThreshold, setConfidenceThreshold] = useState('0.65');
   const [flashThreshold, setFlashThreshold] = useState('45');
@@ -104,8 +108,12 @@ export function SettingsPage() {
       const gs = Number(s.settings.ai_grid_size || '3');
       setGridSize(Number.isFinite(gs) && gs >= 1 && gs <= 10 ? String(Math.floor(gs)) : '3');
       setAiConcurrency(s.settings.ai_concurrency || '2');
+      setAiOnnxConcurrency(s.settings.ai_onnx_concurrency || s.settings.ai_concurrency || '2');
+      setAiOllamaConcurrency(s.settings.ai_ollama_concurrency || '1');
+      setAiApiConcurrency(s.settings.ai_api_concurrency || '4');
       setAiExtractConcurrency(s.settings.ai_extract_concurrency || '2');
       setAiJobConcurrency(s.settings.ai_job_concurrency || '1');
+      setSubtitleJobConcurrency(s.settings.subtitle_job_concurrency || '2');
       setSceneThreshold(s.settings.ai_scene_threshold || '0.22');
       setConfidenceThreshold(s.settings.ai_confidence_threshold || '0.65');
       setFlashThreshold(s.settings.ai_flash_threshold || '45');
@@ -201,7 +209,11 @@ export function SettingsPage() {
     try {
       await api.updateSettings({
         ai_job_concurrency: aiJobConcurrency,
+        subtitle_job_concurrency: subtitleJobConcurrency,
         ai_extract_concurrency: aiExtractConcurrency,
+        ai_onnx_concurrency: aiOnnxConcurrency,
+        ai_ollama_concurrency: aiOllamaConcurrency,
+        ai_api_concurrency: aiApiConcurrency,
         ai_concurrency: aiConcurrency,
       });
       await loadAll();
@@ -763,18 +775,66 @@ export function SettingsPage() {
                 Parallelism &amp; Performance
               </span>
               <span className="text-xs text-zinc-500">
-                Jobs: {aiJobConcurrency}x · Extract: {aiExtractConcurrency}x · AI: {aiConcurrency}x · {openSections.parallelism ? 'Hide' : 'Show'}
+                ONNX: {aiOnnxConcurrency}x · Ollama: {aiOllamaConcurrency}x · API: {aiApiConcurrency}x · Subs: {subtitleJobConcurrency}x · {openSections.parallelism ? 'Hide' : 'Show'}
               </span>
             </button>
             {openSections.parallelism && (
               <form onSubmit={onSaveParallelism} className="space-y-4">
                 <p className="text-xs text-zinc-500">
-                  Tune parallel workers to match your server&apos;s CPU, RAM, and GPU. Higher values speed up analysis, while lower values prevent crashes on modest hardware. (TMDB metadata lookups stay sequential to protect your API key.)
+                  Tune parallel workers per engine so lightweight tasks (ONNX, External APIs, Subtitle-only scans) run fast without overloading RAM/VRAM during heavy Local Ollama analysis. (TMDB metadata lookups stay sequential to protect your API key.)
                 </p>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div>
                     <label className="mb-1 block text-xs font-medium text-zinc-500">
-                      Concurrent Video Jobs (1–4)
+                      ONNX / MobileCLIP Workers (1–8)
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="8"
+                      value={aiOnnxConcurrency}
+                      onChange={(e) => setAiOnnxConcurrency(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      Lightweight CPU/RAM (~100–300 MB). Safe at <code>2–4</code> on most servers.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-500">
+                      Local Ollama Workers (1–8)
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="8"
+                      value={aiOllamaConcurrency}
+                      onChange={(e) => setAiOllamaConcurrency(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      Heavy VRAM/RAM. Keep at <code>1</code> unless you have a high-VRAM GPU or Apple Silicon Pro/Max.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-500">
+                      External VLM API Workers (1–8)
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="8"
+                      value={aiApiConcurrency}
+                      onChange={(e) => setAiApiConcurrency(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      Zero local GPU cost—limited only by your API rate limits. <code>3–6</code> works well.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-500">
+                      Concurrent AI Video Jobs (1–4)
                     </label>
                     <input
                       type="number"
@@ -785,7 +845,23 @@ export function SettingsPage() {
                       className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
                     />
                     <p className="mt-1 text-[11px] text-zinc-500">
-                      Keep at <code>1</code> for local Ollama/ONNX; use <code>2–4</code> for External API or No-AI.
+                      Videos analyzed at once in AI mode. Keep at <code>1</code> for Local Ollama.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-500">
+                      Concurrent Subtitle / No-AI Jobs (1–8)
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="8"
+                      value={subtitleJobConcurrency}
+                      onChange={(e) => setSubtitleJobConcurrency(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      Videos scanned at once in No-AI / subtitle mode. Very light—<code>2–4</code> is safe.
                     </p>
                   </div>
                   <div>
@@ -802,22 +878,6 @@ export function SettingsPage() {
                     />
                     <p className="mt-1 text-[11px] text-zinc-500">
                       Splits Flashing Lights &amp; Key Frame extraction across parallel CPU chunks.
-                    </p>
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-zinc-500">
-                      AI / VLM Workers (1–8)
-                    </label>
-                    <input
-                      type="number"
-                      min="1"
-                      max="8"
-                      value={aiConcurrency}
-                      onChange={(e) => setAiConcurrency(e.target.value)}
-                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                    />
-                    <p className="mt-1 text-[11px] text-zinc-500">
-                      Parallel ONNX scoring, VLM grid batches, and Step-2 sub-category checks.
                     </p>
                   </div>
                 </div>

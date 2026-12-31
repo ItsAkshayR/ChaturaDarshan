@@ -586,12 +586,25 @@ def classify_visual_frames(
     job_id: str = "",
     runtime_ms: int = 0,
     concurrency: int = 2,
+    onnx_concurrency: int = 0,
+    ollama_concurrency: int = 0,
+    api_concurrency: int = 0,
     extract_concurrency: int = 2,
 ) -> list[dict[str, Any]]:
     grid_size = max(1, min(10, int(grid_size)))
     concurrency = max(1, min(8, int(concurrency)))
     extract_concurrency = max(1, min(8, int(extract_concurrency)))
     vlm_provider = "external" if (ai_engine == "external" or (ai_engine == "hybrid" and external_url)) else "ollama"
+    eff_onnx = max(1, min(8, int(onnx_concurrency) if onnx_concurrency > 0 else concurrency))
+    eff_vlm = max(
+        1,
+        min(
+            8,
+            (int(api_concurrency) if api_concurrency > 0 else concurrency)
+            if vlm_provider == "external"
+            else (int(ollama_concurrency) if ollama_concurrency > 0 else concurrency),
+        ),
+    )
     needs_vlm = ai_engine in ("ollama", "external", "hybrid")
 
     if ai_engine == "ollama" and not ollama_url:
@@ -623,7 +636,7 @@ def classify_visual_frames(
             suspicious_indices: list[int] = []
             onnx_failed = False
             pct_end = 96.0 if ai_engine == "onnx" else 60.0
-            onnx_workers = max(1, min(4, concurrency))
+            onnx_workers = eff_onnx
             completed_onnx = 0
             onnx_lock = threading.Lock()
 
@@ -729,13 +742,13 @@ def classify_visual_frames(
                     src = "hybrid_ai" if ai_engine == "hybrid" else ("external_ai" if vlm_provider == "external" else "local_ai")
                     return _make_segment(frame_idx, pts_times, interval_sec, cat, subcat, conf, src, note)
 
-                if len(hits) == 1 or concurrency <= 1:
+                if len(hits) == 1 or eff_vlm <= 1:
                     for hit in hits:
                         if is_job_canceled(job_id):
                             break
                         out_segs.append(_refine_hit(hit))
                 elif hits:
-                    with ThreadPoolExecutor(max_workers=min(len(hits), concurrency)) as sub_pool:
+                    with ThreadPoolExecutor(max_workers=min(len(hits), eff_vlm)) as sub_pool:
                         sub_futs = [sub_pool.submit(_refine_hit, hit) for hit in hits]
                         for sf in as_completed(sub_futs):
                             if is_job_canceled(job_id):
@@ -748,11 +761,11 @@ def classify_visual_frames(
             with batch_lock:
                 completed_batches += 1
                 pct = start_pct + (completed_batches / total_batches) * (96.0 - start_pct)
-                set_job_progress(job_id, pct, f"VLM ({vlm_provider}, {grid_label} grid, {concurrency}x) batch {completed_batches}/{total_batches}")
+                set_job_progress(job_id, pct, f"VLM ({vlm_provider}, {grid_label} grid, {eff_vlm}x) batch {completed_batches}/{total_batches}")
             return out_segs
 
         try:
-            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            with ThreadPoolExecutor(max_workers=eff_vlm) as pool:
                 futures = [pool.submit(_process_batch, b_idx, batch_idxs) for b_idx, batch_idxs in enumerate(batches)]
                 for fut in as_completed(futures):
                     if is_job_canceled(job_id):
@@ -798,6 +811,9 @@ def analyze_video(
     ai_engine: str = "",
     grid_size: int = 0,
     concurrency: int = 0,
+    onnx_concurrency: int = 0,
+    ollama_concurrency: int = 0,
+    api_concurrency: int = 0,
     extract_concurrency: int = 0,
     scene_threshold: float = -1.0,
     confidence_threshold: float = 0.0,
@@ -820,6 +836,9 @@ def analyze_video(
     raw_grid = grid_size if grid_size > 0 else int(os.getenv("AI_GRID_SIZE", "3"))
     eff_grid = max(1, min(10, raw_grid))
     eff_concurrency = max(1, min(8, concurrency if concurrency > 0 else int(os.getenv("AI_CONCURRENCY", "2"))))
+    eff_onnx = max(1, min(8, onnx_concurrency if onnx_concurrency > 0 else int(os.getenv("AI_ONNX_CONCURRENCY", str(eff_concurrency)))))
+    eff_ollama = max(1, min(8, ollama_concurrency if ollama_concurrency > 0 else int(os.getenv("AI_OLLAMA_CONCURRENCY", "1"))))
+    eff_api = max(1, min(8, api_concurrency if api_concurrency > 0 else int(os.getenv("AI_API_CONCURRENCY", "4"))))
     eff_extract = max(1, min(8, extract_concurrency if extract_concurrency > 0 else int(os.getenv("AI_EXTRACT_CONCURRENCY", "2"))))
     eff_scene = scene_threshold if scene_threshold >= 0 else float(os.getenv("SCENE_THRESHOLD", "0.22"))
 
@@ -856,6 +875,9 @@ def analyze_video(
                     job_id=job_id,
                     runtime_ms=runtime_ms,
                     concurrency=eff_concurrency,
+                    onnx_concurrency=eff_onnx,
+                    ollama_concurrency=eff_ollama,
+                    api_concurrency=eff_api,
                     extract_concurrency=eff_extract,
                 )
             segments.extend(f_flash.result())

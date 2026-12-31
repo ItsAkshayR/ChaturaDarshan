@@ -407,6 +407,28 @@ func (r *JobRunner) RestartJob(ctx context.Context, jobID string) (string, error
 }
 
 func (r *JobRunner) maxConcurrentJobs() int {
+	workerURL := strings.TrimSpace(r.aiSetting("ai_worker_url"))
+	if workerURL == "" {
+		workerURL = r.defaultURL
+	}
+	engine := strings.ToLower(strings.TrimSpace(r.aiSetting("ai_engine")))
+	isSubtitleOnly := engine == "none" || workerURL == ""
+
+	if isSubtitleOnly {
+		v := r.aiSetting("subtitle_job_concurrency")
+		if v == "" {
+			v = os.Getenv("CD_SUBTITLE_JOB_CONCURRENCY")
+		}
+		n, _ := strconv.Atoi(strings.TrimSpace(v))
+		if n < 1 {
+			return 2
+		}
+		if n > 8 {
+			return 8
+		}
+		return n
+	}
+
 	v := r.aiSetting("ai_job_concurrency")
 	if v == "" {
 		v = os.Getenv("CD_JOB_CONCURRENCY")
@@ -653,6 +675,9 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath
 	ollamaURL, ollamaModel, sampleInterval := r.ollamaOverrides()
 	gridSize, _ := strconv.Atoi(r.aiSetting("ai_grid_size"))
 	concurrency, _ := strconv.Atoi(r.aiSetting("ai_concurrency"))
+	onnxConcurrency, _ := strconv.Atoi(r.aiSetting("ai_onnx_concurrency"))
+	ollamaConcurrency, _ := strconv.Atoi(r.aiSetting("ai_ollama_concurrency"))
+	apiConcurrency, _ := strconv.Atoi(r.aiSetting("ai_api_concurrency"))
 	extractConcurrency, _ := strconv.Atoi(r.aiSetting("ai_extract_concurrency"))
 	sceneThresh, errScene := strconv.ParseFloat(r.aiSetting("ai_scene_threshold"), 64)
 	if errScene != nil {
@@ -679,6 +704,9 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath
 		"ai_engine":            effectiveEngine,
 		"grid_size":            gridSize,
 		"concurrency":          concurrency,
+		"onnx_concurrency":     onnxConcurrency,
+		"ollama_concurrency":   ollamaConcurrency,
+		"api_concurrency":      apiConcurrency,
 		"extract_concurrency":  extractConcurrency,
 		"scene_threshold":      sceneThresh,
 		"confidence_threshold": confThresh,

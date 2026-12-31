@@ -164,8 +164,12 @@ $script:ollamaUrl = ""
 $ollamaModel = "qwen2.5vl:3b"
 $sampleInterval = "3"
 $aiConcurrency = "1"
+$aiOnnxConcurrency = "2"
+$aiOllamaConcurrency = "1"
+$aiApiConcurrency = "4"
 $aiExtractConcurrency = "2"
-$jobConcurrency = "2"
+$jobConcurrency = "1"
+$subtitleJobConcurrency = "2"
 $profiles = @()
 
 switch ($choice) {
@@ -175,8 +179,12 @@ switch ($choice) {
         $ollamaModel = "qwen2.5vl:7b"
         $sampleInterval = "2"
         $aiConcurrency = "2"
+        $aiOnnxConcurrency = "4"
+        $aiOllamaConcurrency = "2"
+        $aiApiConcurrency = "4"
         $aiExtractConcurrency = "4"
         $jobConcurrency = "1"
+        $subtitleJobConcurrency = "4"
         $profiles = @("--profile", "ai")
         Configure-OllamaHost $ollamaModel
     }
@@ -186,8 +194,12 @@ switch ($choice) {
         $ollamaModel = "qwen2.5vl:3b"
         $sampleInterval = "3"
         $aiConcurrency = "1"
+        $aiOnnxConcurrency = "2"
+        $aiOllamaConcurrency = "1"
+        $aiApiConcurrency = "4"
         $aiExtractConcurrency = "2"
         $jobConcurrency = "1"
+        $subtitleJobConcurrency = "2"
         $profiles = @("--profile", "ai")
         Configure-OllamaHost $ollamaModel
     }
@@ -196,8 +208,12 @@ switch ($choice) {
         $aiWorkerUrl = ""
         $script:ollamaUrl = ""
         $aiConcurrency = "1"
+        $aiOnnxConcurrency = "2"
+        $aiOllamaConcurrency = "1"
+        $aiApiConcurrency = "4"
         $aiExtractConcurrency = "2"
-        $jobConcurrency = "2"
+        $jobConcurrency = "1"
+        $subtitleJobConcurrency = "2"
     }
     default {
         Write-Host "[ERROR] Invalid selection: $choice" -ForegroundColor Red
@@ -211,10 +227,14 @@ CD_HW_ACCEL=auto
 CD_AI_MODE=$aiMode
 CD_AI_WORKER_URL=$aiWorkerUrl
 CD_JOB_CONCURRENCY=$jobConcurrency
+CD_SUBTITLE_JOB_CONCURRENCY=$subtitleJobConcurrency
 OLLAMA_URL=$($script:ollamaUrl)
 OLLAMA_MODEL=$ollamaModel
 SAMPLE_INTERVAL_SEC=$sampleInterval
 AI_CONCURRENCY=$aiConcurrency
+AI_ONNX_CONCURRENCY=$aiOnnxConcurrency
+AI_OLLAMA_CONCURRENCY=$aiOllamaConcurrency
+AI_API_CONCURRENCY=$aiApiConcurrency
 AI_EXTRACT_CONCURRENCY=$aiExtractConcurrency
 FLASH_DELTA_THRESHOLD=45
 CONFIDENCE_THRESHOLD=0.65
