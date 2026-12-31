@@ -126,6 +126,7 @@ func (s *Server) Router() http.Handler {
 			priv.Get("/media", s.handleListMedia)
 			priv.Get("/media/{id}", s.handleGetMedia)
 			priv.Post("/media/{id}/progress", s.handleSaveProgress)
+			priv.Delete("/media/{id}/progress", s.handleDeleteProgress)
 			priv.Post("/media/{id}/tmdb-match", s.requireAdmin(s.handleTMDBMatch))
 
 			// Scene Filters & Onboarding
@@ -147,6 +148,7 @@ func (s *Server) Router() http.Handler {
 			priv.Get("/jobs", s.handleListJobs)
 			priv.Post("/jobs/{id}/cancel", s.requireAdmin(s.handleCancelJob))
 			priv.Post("/jobs/{id}/restart", s.requireAdmin(s.handleRestartJob))
+			priv.Delete("/jobs/{id}", s.requireAdmin(s.handleDeleteJob))
 			priv.Get("/ai/status", s.handleAIStatus)
 
 			// Torrents
@@ -1136,6 +1138,16 @@ func (s *Server) handleSaveProgress(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
 }
 
+func (s *Server) handleDeleteProgress(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	id := chi.URLParam(r, "id")
+	if _, err := s.db.ExecContext(r.Context(), `DELETE FROM watch_progress WHERE user_id = ? AND media_item_id = ?`, u.ID, id); err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to remove watch progress")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
 // --- Scene Filtering Preferences & Sidecar Manifests ---
 
 func (s *Server) handleGetTaxonomy(w http.ResponseWriter, r *http.Request) {
@@ -1271,7 +1283,21 @@ func (s *Server) handleSaveManifest(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGenerateManifest(w http.ResponseWriter, r *http.Request) {
 	fileID := chi.URLParam(r, "fileId")
-	jobID, err := s.jobs.Enqueue(r.Context(), fileID)
+	var req struct {
+		AIEngine string `json:"ai_engine"`
+		Replace  bool   `json:"replace"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	if req.AIEngine != "" || req.Replace {
+		var filterPath string
+		if err := s.db.QueryRowContext(r.Context(), `SELECT COALESCE(filter_json_path, '') FROM media_files WHERE id = ?`, fileID).Scan(&filterPath); err == nil && filterPath != "" {
+			_ = os.Remove(filterPath)
+			_, _ = s.db.ExecContext(r.Context(), `UPDATE media_files SET filter_status = 'missing' WHERE id = ?`, fileID)
+		}
+	}
+
+	jobID, err := s.jobs.EnqueueWithEngine(r.Context(), fileID, req.AIEngine)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1463,6 +1489,15 @@ func (s *Server) handleRestartJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]string{"job_id": newID, "status": "queued"})
 }
 
+func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if err := s.jobs.DeleteJob(id); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
 // --- Torrent Endpoints & Live SSE ---
 
 func (s *Server) handleListTorrents(w http.ResponseWriter, r *http.Request) {
@@ -1595,6 +1630,10 @@ func (s *Server) handleStartStream(w http.ResponseWriter, r *http.Request) {
 	if st, err := os.Stat(filterJSONPath); err == nil && !st.IsDir() {
 		filterStatus = "present"
 	}
+	if u := currentUser(r); u.Role != "admin" && filterStatus != "present" {
+		writeErr(w, http.StatusForbidden, "Filter file (.filter.json) is missing. Only an admin can play unfiltered media.")
+		return
+	}
 
 	var audioCodecs []string
 	_ = json.Unmarshal([]byte(audioJSON), &audioCodecs)
@@ -1633,10 +1672,16 @@ func (s *Server) handleStartStream(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDirectStream(w http.ResponseWriter, r *http.Request) {
 	fileID := chi.URLParam(r, "fileId")
-	var filePath string
-	if err := s.db.QueryRowContext(r.Context(), `SELECT file_path FROM media_files WHERE id = ?`, fileID).Scan(&filePath); err != nil {
+	var filePath, filterJSONPath string
+	if err := s.db.QueryRowContext(r.Context(), `SELECT file_path, COALESCE(filter_json_path, '') FROM media_files WHERE id = ?`, fileID).Scan(&filePath, &filterJSONPath); err != nil {
 		writeErr(w, http.StatusNotFound, "media file not found")
 		return
+	}
+	if u := currentUser(r); u.Role != "admin" {
+		if st, err := os.Stat(filterJSONPath); err != nil || st.IsDir() {
+			writeErr(w, http.StatusForbidden, "Filter file (.filter.json) is missing. Only an admin can play unfiltered media.")
+			return
+		}
 	}
 	f, err := os.Open(filePath)
 	if err != nil {

@@ -39,7 +39,8 @@ export function SettingsPage() {
   const [ollamaModel, setOllamaModel] = useState('');
   const [sampleInterval, setSampleInterval] = useState('2');
   const [aiEngine, setAiEngine] = useState<'onnx' | 'hybrid' | 'ollama' | 'external' | 'none'>('ollama');
-  const [gridSize, setGridSize] = useState<'1' | '2' | '3'>('3');
+  const [gridSize, setGridSize] = useState<string>('3');
+  const [aiConcurrency, setAiConcurrency] = useState<string>('2');
   const [sceneThreshold, setSceneThreshold] = useState('0.22');
   const [confidenceThreshold, setConfidenceThreshold] = useState('0.65');
   const [flashThreshold, setFlashThreshold] = useState('45');
@@ -98,8 +99,9 @@ export function SettingsPage() {
       } else {
         setAiEngine(fp.ai_mode === 'none' ? 'none' : 'ollama');
       }
-      const gs = s.settings.ai_grid_size;
-      setGridSize(gs === '1' || gs === '2' || gs === '3' ? gs : '3');
+      const gs = Number(s.settings.ai_grid_size || '3');
+      setGridSize(Number.isFinite(gs) && gs >= 1 && gs <= 10 ? String(Math.floor(gs)) : '3');
+      setAiConcurrency(s.settings.ai_concurrency || '2');
       setSceneThreshold(s.settings.ai_scene_threshold || '0.22');
       setConfidenceThreshold(s.settings.ai_confidence_threshold || '0.65');
       setFlashThreshold(s.settings.ai_flash_threshold || '45');
@@ -174,6 +176,7 @@ export function SettingsPage() {
         ai_sample_interval_sec: sampleInterval,
         ai_engine: aiEngine,
         ai_grid_size: gridSize,
+        ai_concurrency: aiConcurrency,
         ai_scene_threshold: sceneThreshold,
         ai_confidence_threshold: confidenceThreshold,
         ai_flash_threshold: flashThreshold,
@@ -503,15 +506,33 @@ export function SettingsPage() {
                     <label className="mb-1 block text-xs font-medium text-zinc-500">
                       VLM Grid Batching {aiEngine === 'hybrid' ? '(Hybrid VLM Pass)' : ''}
                     </label>
-                    <select
-                      value={gridSize}
-                      onChange={(e) => setGridSize(e.target.value as '1' | '2' | '3')}
-                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                    >
-                      <option value="3">3×3 Grid (9 frames/call — Fastest &amp; Cheapest)</option>
-                      <option value="2">2×2 Grid (4 frames/call — Balanced Detail)</option>
-                      <option value="1">Off / Gridless (1 frame/call — Max Detail)</option>
-                    </select>
+                    <div className="flex gap-2">
+                      <select
+                        value={Number(gridSize) >= 1 && Number(gridSize) <= 10 ? String(Math.floor(Number(gridSize))) : '3'}
+                        onChange={(e) => setGridSize(e.target.value)}
+                        className="flex-1 rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                      >
+                        <option value="1">1×1 (Gridless — 1 frame/call)</option>
+                        <option value="2">2×2 (4 frames/call)</option>
+                        <option value="3">3×3 (9 frames/call — Default)</option>
+                        <option value="4">4×4 (16 frames/call)</option>
+                        <option value="5">5×5 (25 frames/call)</option>
+                        <option value="6">6×6 (36 frames/call)</option>
+                        <option value="7">7×7 (49 frames/call)</option>
+                        <option value="8">8×8 (64 frames/call)</option>
+                        <option value="9">9×9 (81 frames/call)</option>
+                        <option value="10">10×10 (100 frames/call)</option>
+                      </select>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={gridSize}
+                        onChange={(e) => setGridSize(e.target.value)}
+                        title="Custom grid size N (N×N, 1–10)"
+                        className="w-16 rounded-lg border border-zinc-300 bg-zinc-50 px-2 py-2 text-center text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                      />
+                    </div>
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-zinc-500">Sampling Interval</label>
@@ -626,7 +647,19 @@ export function SettingsPage() {
                   <span>{showAdvancedAI ? 'Hide' : 'Show'}</span>
                 </button>
                 {showAdvancedAI && (
-                  <div className="grid grid-cols-1 gap-3 border-t border-zinc-200 p-3 dark:border-zinc-800 sm:grid-cols-4">
+                  <div className="grid grid-cols-1 gap-3 border-t border-zinc-200 p-3 dark:border-zinc-800 sm:grid-cols-5">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-500">Parallel Workers (1–8)</label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="8"
+                        value={aiConcurrency}
+                        onChange={(e) => setAiConcurrency(e.target.value)}
+                        title="Concurrent ONNX / Ollama / External API workers (Flashing lights & subtitles also run in parallel)"
+                        className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-1.5 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                      />
+                    </div>
                     <div>
                       <label className="mb-1 block text-[11px] text-zinc-500">Confidence Threshold (0.3–0.95)</label>
                       <input

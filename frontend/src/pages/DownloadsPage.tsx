@@ -105,6 +105,18 @@ export function DownloadsPage() {
     }
   };
 
+  const onDeleteJob = async (jobId: string) => {
+    try {
+      await api.deleteJob(jobId);
+      setJobs((prev) => prev.filter((x) => x.id !== jobId));
+      flash('Filter analysis job deleted.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete job';
+      setError(msg);
+      showToast(msg, 'error');
+    }
+  };
+
   const onAddMagnet = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
@@ -329,6 +341,15 @@ export function DownloadsPage() {
                         >
                           <RotateCcw className="h-3.5 w-3.5 text-indigo-400" />
                           Restart
+                        </button>
+                      )}
+                      {isAdmin && (
+                        <button
+                          onClick={() => void onDeleteJob(j.id)}
+                          title="Delete job from history"
+                          className="inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-1 text-[11px] font-medium text-red-400 hover:bg-red-500/10 dark:border-zinc-700"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       )}
                     </div>

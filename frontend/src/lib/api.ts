@@ -274,6 +274,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ position_ms, completed }),
     }),
+  deleteProgress: (id: string) =>
+    request<{ status: string }>(`/api/media/${id}/progress`, { method: 'DELETE' }),
 
   getFilterPrefs: () =>
     request<{
@@ -302,8 +304,11 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(manifest),
     }),
-  generateManifest: (fileId: string) =>
-    request<{ job_id: string; status: string }>(`/api/filters/media/${fileId}/generate`, { method: 'POST' }),
+  generateManifest: (fileId: string, opts?: { ai_engine?: string; replace?: boolean }) =>
+    request<{ job_id: string; status: string }>(`/api/filters/media/${fileId}/generate`, {
+      method: 'POST',
+      body: opts ? JSON.stringify(opts) : undefined,
+    }),
   recheckSegment: (fileId: string, segId: string) =>
     request<{
       ai_used: boolean;
@@ -324,6 +329,7 @@ export const api = {
   listJobs: () => request<{ jobs: JobRow[] }>('/api/jobs'),
   cancelJob: (id: string) => request<{ status: string }>(`/api/jobs/${id}/cancel`, { method: 'POST' }),
   restartJob: (id: string) => request<{ job_id: string; status: string }>(`/api/jobs/${id}/restart`, { method: 'POST' }),
+  deleteJob: (id: string) => request<{ status: string }>(`/api/jobs/${id}`, { method: 'DELETE' }),
   aiStatus: () =>
     request<{
       ai_mode: 'high' | 'low' | 'none';

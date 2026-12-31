@@ -56,6 +56,8 @@ export function MediaDetailPage() {
   const [rules, setRules] = useState<Record<string, FilterAction>>({});
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
+  const [selectedEngine, setSelectedEngine] = useState<string>('default');
+  const [activeJob, setActiveJob] = useState<{ id: string; progress_pct: number; stage?: string } | null>(null);
   const [matching, setMatching] = useState(false);
   const [error, setError] = useState('');
   const [nowTick, setNowTick] = useState(Date.now());
@@ -107,16 +109,52 @@ export function MediaDetailPage() {
     return Object.entries(map);
   }, [manifest]);
 
-  const onGenerate = async () => {
+  const onGenerate = async (engineOverride?: string) => {
     if (!item) return;
+    const eng = engineOverride ?? selectedEngine;
     setGenerating(true);
+    setManifestStatus('missing');
+    setManifest(null);
+    setActiveJob({ id: '', progress_pct: 5, stage: 'Starting filter generation…' });
     try {
-      await api.generateManifest(item.file_id);
-      setTimeout(() => {
-        void load().finally(() => setGenerating(false));
-      }, 1800);
-    } catch {
+      const res = await api.generateManifest(item.file_id, {
+        ai_engine: eng && eng !== 'default' ? eng : undefined,
+        replace: true,
+      });
+      const jobId = res.job_id;
+      setActiveJob({ id: jobId, progress_pct: 5, stage: 'Queued…' });
+
+      const poll = async () => {
+        try {
+          const { jobs } = await api.listJobs();
+          const job = jobs.find((j) => j.id === jobId);
+          if (job) {
+            setActiveJob({ id: job.id, progress_pct: job.progress_pct, stage: job.stage });
+            if (job.status === 'completed') {
+              setActiveJob(null);
+              await load();
+              setGenerating(false);
+              addToast('Filter manifest ready!', 'success');
+              return;
+            }
+            if (job.status === 'failed' || job.status === 'canceled') {
+              setActiveJob(null);
+              await load();
+              setGenerating(false);
+              addToast(job.error_msg || `Filter job ${job.status}`, 'error');
+              return;
+            }
+          }
+        } catch {
+          // keep polling
+        }
+        window.setTimeout(() => void poll(), 1500);
+      };
+      window.setTimeout(() => void poll(), 1000);
+    } catch (err) {
+      setActiveJob(null);
       setGenerating(false);
+      addToast(err instanceof Error ? err.message : 'Failed to start filter generation', 'error');
     }
   };
 
@@ -281,39 +319,76 @@ export function MediaDetailPage() {
 
             {/* Action Buttons */}
             <div className="flex flex-wrap items-center gap-3 pt-1">
-              <button
-                onClick={() => navigate(`/play/${item.id}`)}
-                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-md transition hover:bg-indigo-500"
-              >
-                <Play className="h-4 w-4 fill-current" />
-                {hasResume ? `Resume (${formatTimestamp(item.position_ms)})` : 'Play'}
-              </button>
+              {(() => {
+                const canPlay = !generating && (manifestStatus === 'present' || isAdmin);
+                return (
+                  <>
+                    <button
+                      onClick={() => navigate(`/play/${item.id}`)}
+                      disabled={!canPlay}
+                      title={
+                        generating
+                          ? 'Please wait until filter generation completes'
+                          : !canPlay
+                          ? 'Filter file (.filter.json) required — only Admin can play without a filter'
+                          : 'Play video'
+                      }
+                      className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-md transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Play className="h-4 w-4 fill-current" />
+                      {generating
+                        ? 'Preparing Filter…'
+                        : hasResume
+                        ? `Resume (${formatTimestamp(item.position_ms)})`
+                        : 'Play'}
+                    </button>
 
-              {hasResume && (
-                <button
-                  onClick={async () => {
-                    await api.saveProgress(item.id, 0, false);
-                    navigate(`/play/${item.id}`);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-4 py-3 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+                    {hasResume && (
+                      <button
+                        disabled={!canPlay}
+                        onClick={async () => {
+                          await api.saveProgress(item.id, 0, false);
+                          navigate(`/play/${item.id}`);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-4 py-3 text-xs font-medium hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Start Over
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
+
+              {/* Pre-Playback AI Engine Picker + Generate/Replace */}
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={selectedEngine}
+                  disabled={generating}
+                  onChange={(e) => setSelectedEngine(e.target.value)}
+                  title="Choose AI engine for .filter.json"
+                  className="rounded-xl border border-zinc-300 bg-white px-3 py-3 text-xs font-medium dark:border-zinc-700 dark:bg-zinc-900 disabled:opacity-50"
                 >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Start Over
+                  <option value="default">AI Engine: Default (Server Setting)</option>
+                  <option value="onnx">Fast CPU (ONNX CLIP)</option>
+                  <option value="hybrid">Hybrid (ONNX + VLM Grid)</option>
+                  <option value="ollama">Local VLM (Ollama)</option>
+                  <option value="external">External Vision API</option>
+                  <option value="none">No AI (Subtitles + Flash Only)</option>
+                </select>
+                <button
+                  onClick={() => void onGenerate()}
+                  disabled={generating}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-4 py-3 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+                  {generating
+                    ? 'Analyzing…'
+                    : manifestStatus === 'present'
+                    ? 'Replace & Re-Analyze'
+                    : 'Generate .filter.json'}
                 </button>
-              )}
-
-              <button
-                onClick={() => void onGenerate()}
-                disabled={generating}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-4 py-3 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
-              >
-                <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-                {generating
-                  ? 'Analyzing…'
-                  : manifestStatus === 'present'
-                  ? 'Re-run AI Filter Scan'
-                  : 'Generate .filter.json'}
-              </button>
+              </div>
 
               {!item.poster_url && (
                 <button
@@ -326,19 +401,45 @@ export function MediaDetailPage() {
               )}
             </div>
 
+            {/* Live Loading Bar while regenerating filter */}
+            {generating && activeJob && (
+              <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-3 space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-indigo-300">
+                    Generating new .filter.json{activeJob.stage ? ` — ${activeJob.stage}` : ''}
+                  </span>
+                  <span className="font-mono text-indigo-300">{Number(activeJob.progress_pct || 0).toFixed(2)}%</span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                  <div
+                    className="h-full rounded-full bg-indigo-500 transition-all duration-500"
+                    style={{ width: `${Math.min(100, Math.max(2, Number(activeJob.progress_pct || 0)))}%` }}
+                  />
+                </div>
+                <p className="text-[11px] text-zinc-400">Playback is locked until the new filter file is ready.</p>
+              </div>
+            )}
+
             {/* Filter Parity Status */}
             <div className="pt-1 text-xs">
               {manifestStatus === 'present' ? (
-                <span className="inline-flex items-center gap-1.5 text-emerald-500">
+                <span className="inline-flex flex-wrap items-center gap-1.5 text-emerald-500">
                   <CheckCircle2 className="h-4 w-4" />
                   Filter manifest ready ({manifest?.segments.length ?? 0} flagged scene(s))
+                  {manifest?.analysis_stats?.engine && (
+                    <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-400">
+                      Engine: {manifest.analysis_stats.engine}
+                    </span>
+                  )}
                 </span>
-              ) : (
+              ) : !generating ? (
                 <span className="inline-flex items-center gap-1.5 text-amber-500">
                   <AlertTriangle className="h-4 w-4" />
-                  .filter.json missing — generate before watching to apply scene filters
+                  {isAdmin
+                    ? '.filter.json missing — generate before watching to apply scene filters (Admin can still play unfiltered)'
+                    : '.filter.json missing — playback is blocked until a filter file is generated'}
                 </span>
-              )}
+              ) : null}
             </div>
           </div>
         </div>

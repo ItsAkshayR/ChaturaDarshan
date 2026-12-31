@@ -28,6 +28,7 @@ class AnalyzeRequest(BaseModel):
     sample_interval_sec: int = 0
     ai_engine: str = ""
     grid_size: int = 0
+    concurrency: int = 0
     scene_threshold: float = -1.0
     confidence_threshold: float = 0.0
     flash_threshold: float = 0.0
@@ -92,6 +93,7 @@ def analyze(req: AnalyzeRequest):
         job_id=req.job_id,
         ai_engine=req.ai_engine,
         grid_size=req.grid_size,
+        concurrency=req.concurrency,
         scene_threshold=req.scene_threshold,
         confidence_threshold=req.confidence_threshold,
         flash_threshold=req.flash_threshold,

@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Film, Search, Play, AlertTriangle, CheckCircle2, FolderOpen, RefreshCw, Sparkles } from 'lucide-react';
+import { Film, Search, Play, AlertTriangle, CheckCircle2, FolderOpen, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
 import { api, formatBytes, formatDuration, Library, MediaItem } from '../lib/api';
 import { useAuthStore } from '../store/auth';
+import { useToastStore } from '../store/toast';
 
 export function LibraryPage() {
   const user = useAuthStore((s) => s.user);
+  const showToast = useToastStore((s) => s.show);
   const [libraries, setLibraries] = useState<Library[]>([]);
   const [items, setItems] = useState<MediaItem[]>([]);
   const [selectedLib, setSelectedLib] = useState('');
@@ -141,22 +143,43 @@ export function LibraryPage() {
             {continueWatching.map((item) => {
               const pct = item.runtime_ms > 0 ? Math.min(100, (item.position_ms / item.runtime_ms) * 100) : 0;
               return (
-                <Link
+                <div
                   key={`cw-${item.id}`}
-                  to={`/media/${item.id}`}
-                  className="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm transition hover:border-indigo-500/60 dark:border-zinc-800 dark:bg-zinc-900/70"
+                  className="group relative overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm transition hover:border-indigo-500/60 dark:border-zinc-800 dark:bg-zinc-900/70"
                 >
-                  <div className="p-3.5 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-semibold">{item.title}</div>
-                      <div className="text-xs text-indigo-400">Resume at {formatDuration(item.position_ms)}</div>
+                  <Link to={`/media/${item.id}`} className="block p-3.5 pr-10">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-semibold">{item.title}</div>
+                        <div className="text-xs text-indigo-400">Resume at {formatDuration(item.position_ms)}</div>
+                      </div>
+                      <Play className="h-5 w-5 shrink-0 text-indigo-400 fill-current" />
                     </div>
-                    <Play className="h-5 w-5 shrink-0 text-indigo-400 fill-current" />
-                  </div>
+                  </Link>
+                  <button
+                    type="button"
+                    title="Remove from Continue Watching"
+                    onClick={async (e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      try {
+                        await api.deleteProgress(item.id);
+                        setItems((prev) =>
+                          prev.map((x) => (x.id === item.id ? { ...x, position_ms: 0, completed: false } : x)),
+                        );
+                        showToast(`Removed "${item.title}" from Continue Watching`, 'info');
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : 'Failed to remove progress', 'error');
+                      }
+                    }}
+                    className="absolute right-2 top-2 rounded-md p-1 text-zinc-400 opacity-75 transition hover:bg-red-500/15 hover:text-red-400 group-hover:opacity-100"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                   <div className="h-1 bg-zinc-200 dark:bg-zinc-800">
                     <div className="h-full bg-indigo-500" style={{ width: `${pct}%` }} />
                   </div>
-                </Link>
+                </div>
               );
             })}
           </div>

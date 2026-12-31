@@ -269,26 +269,28 @@ func ScanSubtitleFile(subPath string, terms []string, padBeforeMS, padAfterMS in
 
 // JobRunner executes async .filter.json generation jobs via Local AI worker or built-in fallback.
 type JobRunner struct {
-	db            *sql.DB
-	defaultURL    string
-	httpClient    *http.Client
-	mu            sync.Mutex
-	queue         chan string
-	activeCancels map[string]context.CancelFunc
-	stopCh        chan struct{}
-	initialized   bool
+	db                 *sql.DB
+	defaultURL         string
+	httpClient         *http.Client
+	mu                 sync.Mutex
+	queue              chan string
+	activeCancels      map[string]context.CancelFunc
+	jobEngineOverrides map[string]string
+	stopCh             chan struct{}
+	initialized        bool
 }
 
 // NewJobRunner creates and starts a single-concurrency background job runner.
 func NewJobRunner(conn *sql.DB, defaultAIWorkerURL string) *JobRunner {
 	r := &JobRunner{
-		db:            conn,
-		defaultURL:    strings.TrimRight(defaultAIWorkerURL, "/"),
-		httpClient:    &http.Client{Timeout: 2 * time.Hour},
-		queue:         make(chan string, 128),
-		activeCancels: make(map[string]context.CancelFunc),
-		stopCh:        make(chan struct{}),
-		initialized:   true,
+		db:                 conn,
+		defaultURL:         strings.TrimRight(defaultAIWorkerURL, "/"),
+		httpClient:         &http.Client{Timeout: 2 * time.Hour},
+		queue:              make(chan string, 128),
+		activeCancels:      make(map[string]context.CancelFunc),
+		jobEngineOverrides: make(map[string]string),
+		stopCh:             make(chan struct{}),
+		initialized:        true,
 	}
 	go r.loop()
 	return r
@@ -306,6 +308,11 @@ func (r *JobRunner) Stop() {
 
 // Enqueue creates a job record in SQLite and schedules async .filter.json generation.
 func (r *JobRunner) Enqueue(ctx context.Context, mediaFileID string) (string, error) {
+	return r.EnqueueWithEngine(ctx, mediaFileID, "")
+}
+
+// EnqueueWithEngine creates a job record with an optional per-job AI engine override.
+func (r *JobRunner) EnqueueWithEngine(ctx context.Context, mediaFileID, engineOverride string) (string, error) {
 	jobID := uuid.NewString()
 	_, err := r.db.ExecContext(ctx,
 		`INSERT INTO jobs (id, type, media_file_id, status, progress_pct) VALUES (?, 'ai_analyze', ?, 'queued', 0)`,
@@ -313,6 +320,11 @@ func (r *JobRunner) Enqueue(ctx context.Context, mediaFileID string) (string, er
 	)
 	if err != nil {
 		return "", err
+	}
+	if strings.TrimSpace(engineOverride) != "" {
+		r.mu.Lock()
+		r.jobEngineOverrides[jobID] = strings.TrimSpace(engineOverride)
+		r.mu.Unlock()
 	}
 	_, _ = r.db.ExecContext(ctx,
 		`UPDATE media_files SET filter_status = 'queued' WHERE id = ?`,
@@ -324,6 +336,19 @@ func (r *JobRunner) Enqueue(ctx context.Context, mediaFileID string) (string, er
 		log.Printf("job queue full; job %s stored in SQLite", jobID)
 	}
 	return jobID, nil
+}
+
+// DeleteJob cancels a job if active and removes it from the jobs table.
+func (r *JobRunner) DeleteJob(jobID string) error {
+	var status string
+	if err := r.db.QueryRow(`SELECT status FROM jobs WHERE id = ?`, jobID).Scan(&status); err != nil {
+		return fmt.Errorf("job not found")
+	}
+	if status == "queued" || status == "running" {
+		_ = r.CancelJob(jobID)
+	}
+	_, err := r.db.Exec(`DELETE FROM jobs WHERE id = ?`, jobID)
+	return err
 }
 
 // CancelJob cancels a queued or running job and notifies the AI worker to stop immediately.
@@ -444,11 +469,13 @@ func (r *JobRunner) processJob(jobID string) {
 	jobCtx, cancel := context.WithCancel(context.Background())
 	r.mu.Lock()
 	r.activeCancels[jobID] = cancel
+	engineOverride := r.jobEngineOverrides[jobID]
 	r.mu.Unlock()
 	defer func() {
 		cancel()
 		r.mu.Lock()
 		delete(r.activeCancels, jobID)
+		delete(r.jobEngineOverrides, jobID)
 		r.mu.Unlock()
 	}()
 
@@ -487,16 +514,19 @@ func (r *JobRunner) processJob(jobID string) {
 		}
 	}
 
-	// 1. Try Local AI Worker microservice if configured
-	if workerURL := r.aiWorkerURL(); workerURL != "" {
+	// 1. Try Local AI Worker microservice if configured (unless job explicitly requested "none")
+	if workerURL := r.aiWorkerURL(); workerURL != "" && strings.ToLower(engineOverride) != "none" {
 		_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 10, stage = 'Starting AI worker...', updated_at = datetime('now') WHERE id = ?`, jobID)
-		manifest, err := r.callAIWorker(jobCtx, jobID, workerURL, filePath, filterPath, title, fileHash, runtimeMS, terms)
+		manifest, err := r.callAIWorker(jobCtx, jobID, workerURL, filePath, filterPath, title, fileHash, runtimeMS, terms, engineOverride)
 		if jobCtx.Err() == context.Canceled {
 			return
 		}
 		if err == nil && manifest != nil {
 			if manifest.AnalysisStats == nil {
-				eng := r.aiSetting("ai_engine")
+				eng := engineOverride
+				if eng == "" {
+					eng = r.aiSetting("ai_engine")
+				}
 				if eng == "" {
 					eng = "ollama"
 				}
@@ -568,15 +598,20 @@ func (r *JobRunner) ollamaOverrides() (string, string, int) {
 	return u, m, interval
 }
 
-func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath, outputPath, title, fileHash string, runtimeMS int64, terms []string) (*Manifest, error) {
+func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath, outputPath, title, fileHash string, runtimeMS int64, terms []string, engineOverride string) (*Manifest, error) {
 	ollamaURL, ollamaModel, sampleInterval := r.ollamaOverrides()
 	gridSize, _ := strconv.Atoi(r.aiSetting("ai_grid_size"))
+	concurrency, _ := strconv.Atoi(r.aiSetting("ai_concurrency"))
 	sceneThresh, errScene := strconv.ParseFloat(r.aiSetting("ai_scene_threshold"), 64)
 	if errScene != nil {
 		sceneThresh = -1
 	}
 	confThresh, _ := strconv.ParseFloat(r.aiSetting("ai_confidence_threshold"), 64)
 	flashThresh, _ := strconv.ParseFloat(r.aiSetting("ai_flash_threshold"), 64)
+	effectiveEngine := strings.TrimSpace(engineOverride)
+	if effectiveEngine == "" {
+		effectiveEngine = r.aiSetting("ai_engine")
+	}
 
 	payload := map[string]any{
 		"job_id":               jobID,
@@ -589,8 +624,9 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath
 		"ollama_url":           ollamaURL,
 		"ollama_model":         ollamaModel,
 		"sample_interval_sec":  sampleInterval,
-		"ai_engine":            r.aiSetting("ai_engine"),
+		"ai_engine":            effectiveEngine,
 		"grid_size":            gridSize,
+		"concurrency":          concurrency,
 		"scene_threshold":      sceneThresh,
 		"confidence_threshold": confThresh,
 		"flash_threshold":      flashThresh,

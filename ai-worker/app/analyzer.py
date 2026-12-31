@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -344,7 +345,9 @@ def _build_grid_image_b64(batch_frames: list[Path], grid_size: int) -> str:
     from PIL import Image, ImageDraw
 
     imgs = [Image.open(p).convert("RGB") for p in batch_frames]
-    w, h = imgs[0].size
+    orig_w, orig_h = imgs[0].size
+    w = max(160, min(orig_w, 1536 // max(1, grid_size)))
+    h = max(90, int(orig_h * (w / max(1, orig_w))))
     cols = grid_size
     rows = (len(imgs) + cols - 1) // cols
     canvas = Image.new("RGB", (w * cols, h * rows), (12, 12, 14))
@@ -357,8 +360,9 @@ def _build_grid_image_b64(batch_frames: list[Path], grid_size: int) -> str:
             im = im.resize((w, h), Image.Resampling.BILINEAR)
         canvas.paste(im, (x, y))
         label = f" {idx + 1} "
-        draw.rectangle([x + 4, y + 4, x + 28, y + 22], fill=(0, 0, 0))
-        draw.text((x + 8, y + 7), label, fill=(255, 220, 80))
+        badge_w = 24 if idx + 1 < 10 else (30 if idx + 1 < 100 else 36)
+        draw.rectangle([x + 3, y + 3, x + 3 + badge_w, y + 20], fill=(0, 0, 0))
+        draw.text((x + 6, y + 6), label, fill=(255, 220, 80))
 
     buf = BytesIO()
     canvas.save(buf, format="JPEG", quality=82)
@@ -490,8 +494,10 @@ def classify_visual_frames(
     min_confidence: float = 0.65,
     job_id: str = "",
     runtime_ms: int = 0,
+    concurrency: int = 2,
 ) -> list[dict[str, Any]]:
-    grid_size = max(1, min(3, int(grid_size)))
+    grid_size = max(1, min(10, int(grid_size)))
+    concurrency = max(1, min(8, int(concurrency)))
     vlm_provider = "external" if (ai_engine == "external" or (ai_engine == "hybrid" and external_url)) else "ollama"
     needs_vlm = ai_engine in ("ollama", "external", "hybrid")
 
@@ -521,30 +527,42 @@ def classify_visual_frames(
             suspicious_indices: list[int] = []
             onnx_failed = False
             pct_end = 96.0 if ai_engine == "onnx" else 60.0
-            for idx, frame in enumerate(frames):
-                if is_job_canceled(job_id):
-                    break
-                pct = 36.5 + ((idx + 1) / total_frames) * (pct_end - 36.5)
-                set_job_progress(job_id, pct, f"ONNX CLIP scoring frame {idx + 1}/{total_frames}")
-                try:
-                    res = score_frame(frame)
-                except Exception:
-                    onnx_failed = True
-                    break
-                cat = res["category"]
-                conf = float(res["confidence"])
-                if ai_engine == "onnx":
-                    if cat in CATEGORY_MAP and conf >= min_confidence:
-                        segments.append(
-                            _make_segment(
-                                idx, pts_times, interval_sec, cat, res["subcategory"],
-                                conf, "onnx_clip", f"ONNX CLIP match ({conf:.2f})",
-                            )
-                        )
-                else:
-                    if cat in CATEGORY_MAP and conf >= prefilter_thresh:
-                        suspicious_indices.append(idx)
+            onnx_workers = max(1, min(4, concurrency))
+            completed_onnx = 0
+            onnx_lock = threading.Lock()
 
+            def _score_one(idx: int) -> tuple[int, dict[str, Any]]:
+                return idx, score_frame(frames[idx])
+
+            with ThreadPoolExecutor(max_workers=onnx_workers) as pool:
+                futures = [pool.submit(_score_one, idx) for idx in range(len(frames))]
+                for fut in as_completed(futures):
+                    if is_job_canceled(job_id):
+                        break
+                    try:
+                        idx, res = fut.result()
+                    except Exception:
+                        onnx_failed = True
+                        break
+                    with onnx_lock:
+                        completed_onnx += 1
+                        pct = 36.5 + (completed_onnx / total_frames) * (pct_end - 36.5)
+                        set_job_progress(job_id, pct, f"ONNX CLIP scoring frame {completed_onnx}/{total_frames}")
+                    cat = res["category"]
+                    conf = float(res["confidence"])
+                    if ai_engine == "onnx":
+                        if cat in CATEGORY_MAP and conf >= min_confidence:
+                            segments.append(
+                                _make_segment(
+                                    idx, pts_times, interval_sec, cat, res["subcategory"],
+                                    conf, "onnx_clip", f"ONNX CLIP match ({conf:.2f})",
+                                )
+                            )
+                    else:
+                        if cat in CATEGORY_MAP and conf >= prefilter_thresh:
+                            suspicious_indices.append(idx)
+
+            suspicious_indices.sort()
             if ai_engine == "onnx" or is_job_canceled(job_id):
                 return merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
             if not onnx_failed:
@@ -558,62 +576,79 @@ def classify_visual_frames(
         total_batches = max(1, len(batches))
         start_pct = 60.0 if ai_engine == "hybrid" else 36.5
         grid_label = f"{grid_size}x{grid_size}" if grid_size > 1 else "1x1"
+        batch_lock = threading.Lock()
+        completed_batches = 0
 
-        try:
+        def _process_batch(b_idx: int, batch_idxs: list[int]) -> list[dict[str, Any]]:
+            nonlocal completed_batches
+            if is_job_canceled(job_id):
+                return []
+            batch_paths = [frames[i] for i in batch_idxs]
+            grid_b64 = _build_grid_image_b64(batch_paths, grid_size)
+            out_segs: list[dict[str, Any]] = []
             with httpx.Client(timeout=90.0) as client:
-                for b_idx, batch_idxs in enumerate(batches):
+                hits: list[tuple[int, str, float, str]] = []
+                if len(batch_idxs) == 1:
+                    d1 = _call_vlm_json(
+                        client, vlm_provider, ollama_url, ollama_model,
+                        external_url, external_key, external_model,
+                        _build_main_prompt(), grid_b64, max_tokens=90,
+                    )
+                    cat = str(d1.get("category", "none"))
+                    conf = float(d1.get("confidence", 0.0) or 0.0)
+                    if cat in CATEGORY_MAP and conf >= min_confidence:
+                        hits.append((batch_idxs[0], cat, conf, str(d1.get("note", ""))))
+                else:
+                    d1 = _call_vlm_json(
+                        client, vlm_provider, ollama_url, ollama_model,
+                        external_url, external_key, external_model,
+                        _build_grid_prompt(len(batch_idxs)), grid_b64, max_tokens=200,
+                    )
+                    for h in d1.get("hits", []) or []:
+                        try:
+                            cell = int(h.get("cell", 0)) - 1
+                            cat = str(h.get("category", "none"))
+                            conf = float(h.get("confidence", 0.0) or 0.0)
+                            if 0 <= cell < len(batch_idxs) and cat in CATEGORY_MAP and conf >= min_confidence:
+                                hits.append((batch_idxs[cell], cat, conf, str(h.get("note", ""))))
+                        except Exception:
+                            continue
+
+                for frame_idx, cat, conf, note in hits:
                     if is_job_canceled(job_id):
                         break
-                    pct = start_pct + ((b_idx + 1) / total_batches) * (96.0 - start_pct)
-                    set_job_progress(job_id, pct, f"VLM ({vlm_provider}, {grid_label} grid) batch {b_idx + 1}/{total_batches}")
-                    batch_paths = [frames[i] for i in batch_idxs]
-                    grid_b64 = _build_grid_image_b64(batch_paths, grid_size)
+                    subcat = ""
+                    valid_subs = {s["id"] for s in CATEGORY_MAP[cat]["subcategories"]}
+                    single_b64 = base64.b64encode(frames[frame_idx].read_bytes()).decode("ascii")
+                    d2 = _call_vlm_json(
+                        client, vlm_provider, ollama_url, ollama_model,
+                        external_url, external_key, external_model,
+                        _build_sub_prompt(cat), single_b64, max_tokens=90,
+                    )
+                    cand = str(d2.get("subcategory", ""))
+                    if cand in valid_subs:
+                        subcat = cand
+                    if d2.get("note"):
+                        note = str(d2.get("note", ""))
+                    src = "hybrid_ai" if ai_engine == "hybrid" else ("external_ai" if vlm_provider == "external" else "local_ai")
+                    out_segs.append(_make_segment(frame_idx, pts_times, interval_sec, cat, subcat, conf, src, note))
 
-                    hits: list[tuple[int, str, float, str]] = []
-                    if len(batch_idxs) == 1:
-                        d1 = _call_vlm_json(
-                            client, vlm_provider, ollama_url, ollama_model,
-                            external_url, external_key, external_model,
-                            _build_main_prompt(), grid_b64, max_tokens=90,
-                        )
-                        cat = str(d1.get("category", "none"))
-                        conf = float(d1.get("confidence", 0.0) or 0.0)
-                        if cat in CATEGORY_MAP and conf >= min_confidence:
-                            hits.append((batch_idxs[0], cat, conf, str(d1.get("note", ""))))
-                    else:
-                        d1 = _call_vlm_json(
-                            client, vlm_provider, ollama_url, ollama_model,
-                            external_url, external_key, external_model,
-                            _build_grid_prompt(len(batch_idxs)), grid_b64, max_tokens=160,
-                        )
-                        for h in d1.get("hits", []) or []:
-                            try:
-                                cell = int(h.get("cell", 0)) - 1
-                                cat = str(h.get("category", "none"))
-                                conf = float(h.get("confidence", 0.0) or 0.0)
-                                if 0 <= cell < len(batch_idxs) and cat in CATEGORY_MAP and conf >= min_confidence:
-                                    hits.append((batch_idxs[cell], cat, conf, str(h.get("note", ""))))
-                            except Exception:
-                                continue
+            with batch_lock:
+                completed_batches += 1
+                pct = start_pct + (completed_batches / total_batches) * (96.0 - start_pct)
+                set_job_progress(job_id, pct, f"VLM ({vlm_provider}, {grid_label} grid, {concurrency}x) batch {completed_batches}/{total_batches}")
+            return out_segs
 
-                    for frame_idx, cat, conf, note in hits:
-                        if is_job_canceled(job_id):
-                            break
-                        subcat = ""
-                        valid_subs = {s["id"] for s in CATEGORY_MAP[cat]["subcategories"]}
-                        single_b64 = base64.b64encode(frames[frame_idx].read_bytes()).decode("ascii")
-                        d2 = _call_vlm_json(
-                            client, vlm_provider, ollama_url, ollama_model,
-                            external_url, external_key, external_model,
-                            _build_sub_prompt(cat), single_b64, max_tokens=90,
-                        )
-                        cand = str(d2.get("subcategory", ""))
-                        if cand in valid_subs:
-                            subcat = cand
-                        if d2.get("note"):
-                            note = str(d2.get("note", ""))
-                        src = "hybrid_ai" if ai_engine == "hybrid" else ("external_ai" if vlm_provider == "external" else "local_ai")
-                        segments.append(_make_segment(frame_idx, pts_times, interval_sec, cat, subcat, conf, src, note))
+        try:
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                futures = [pool.submit(_process_batch, b_idx, batch_idxs) for b_idx, batch_idxs in enumerate(batches)]
+                for fut in as_completed(futures):
+                    if is_job_canceled(job_id):
+                        break
+                    try:
+                        segments.extend(fut.result())
+                    except Exception:
+                        continue
         finally:
             if vlm_provider == "ollama" and ollama_url:
                 unload_ollama_model(ollama_url, ollama_model)
@@ -650,6 +685,7 @@ def analyze_video(
     job_id: str = "",
     ai_engine: str = "",
     grid_size: int = 0,
+    concurrency: int = 0,
     scene_threshold: float = -1.0,
     confidence_threshold: float = 0.0,
     flash_threshold: float = 0.0,
@@ -668,7 +704,9 @@ def analyze_video(
     min_conf = confidence_threshold if confidence_threshold > 0 else float(os.getenv("CONFIDENCE_THRESHOLD", "0.65"))
     env_interval = int(os.getenv("SAMPLE_INTERVAL_SEC", "2"))
     interval_sec = max(1, min(15, sample_interval_sec if sample_interval_sec > 0 else env_interval))
-    eff_grid = grid_size if grid_size in (1, 2, 3) else int(os.getenv("AI_GRID_SIZE", "3"))
+    raw_grid = grid_size if grid_size > 0 else int(os.getenv("AI_GRID_SIZE", "3"))
+    eff_grid = max(1, min(10, raw_grid))
+    eff_concurrency = max(1, min(8, concurrency if concurrency > 0 else int(os.getenv("AI_CONCURRENCY", "2"))))
     eff_scene = scene_threshold if scene_threshold >= 0 else float(os.getenv("SCENE_THRESHOLD", "0.22"))
 
     engine = (ai_engine or os.getenv("AI_ENGINE", "")).strip().lower()
@@ -681,14 +719,15 @@ def analyze_video(
             engine = "none"
 
     try:
-        set_job_progress(job_id, 11.0, "Initializing analysis...")
+        set_job_progress(job_id, 11.0, "Running flash, subtitle & AI scans in parallel...")
         segments: list[dict[str, Any]] = []
-        segments.extend(detect_flashing_lights(video_path, flash_thresh, job_id=job_id, runtime_ms=runtime_ms))
-        set_job_progress(job_id, 21.0, "Scanning sidecar subtitles...")
-        segments.extend(scan_sidecar_subtitles(video_path, wordlist))
-        if engine in ("onnx", "hybrid", "ollama", "external"):
-            segments.extend(
-                classify_visual_frames(
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_flash = pool.submit(detect_flashing_lights, video_path, flash_thresh, job_id, runtime_ms)
+            f_subs = pool.submit(scan_sidecar_subtitles, video_path, wordlist)
+            f_vis = None
+            if engine in ("onnx", "hybrid", "ollama", "external"):
+                f_vis = pool.submit(
+                    classify_visual_frames,
                     video_path=video_path,
                     ai_engine=engine,
                     ollama_url=effective_url,
@@ -702,8 +741,12 @@ def analyze_video(
                     min_confidence=min_confidence_clamp(min_conf),
                     job_id=job_id,
                     runtime_ms=runtime_ms,
+                    concurrency=eff_concurrency,
                 )
-            )
+            segments.extend(f_flash.result())
+            segments.extend(f_subs.result())
+            if f_vis is not None:
+                segments.extend(f_vis.result())
 
         set_job_progress(job_id, 98.0, "Merging & finalizing manifest...")
         segments = merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
