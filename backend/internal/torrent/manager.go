@@ -151,7 +151,24 @@ func (m *Manager) registerTorrent(ctx context.Context, t *atorrent.Torrent, magn
 	}
 
 	m.applyPolicy(t, false)
-	t.DownloadAll()
+	if t.Info() != nil {
+		t.DownloadAll()
+	} else {
+		go func(tor *atorrent.Torrent) {
+			select {
+			case <-tor.GotInfo():
+				m.mu.Lock()
+				isPaused := m.paused[tor.InfoHash().HexString()]
+				m.mu.Unlock()
+				if !isPaused {
+					m.applyPolicy(tor, false)
+					tor.DownloadAll()
+				}
+			case <-tor.Closed():
+			case <-m.stopCh:
+			}
+		}(t)
+	}
 
 	_, _ = m.db.ExecContext(ctx, `
 		INSERT INTO torrents (id, info_hash, name, magnet_uri, save_path, status)
