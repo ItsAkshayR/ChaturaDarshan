@@ -1,10 +1,31 @@
 # ChaturaDarshan Interactive Docker Installer (Windows PowerShell)
-# Ollama runs natively on the host OR on a separate remote server — keeping Docker lightweight.
+# Supports both:
+#   irm https://raw.githubusercontent.com/ItsAkshayR/ChaturaDarshan/dev/scripts/install.ps1 | iex
+#   .\scripts\install.ps1
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = Split-Path -Parent $PSScriptRoot
-Set-Location $RepoRoot
+$RepoUrl = if ($env:CD_REPO_URL) { $env:CD_REPO_URL } else { "https://github.com/ItsAkshayR/ChaturaDarshan.git" }
+$Branch = if ($env:CD_BRANCH) { $env:CD_BRANCH } else { "dev" }
+$InstallDir = if ($env:CD_INSTALL_DIR) { $env:CD_INSTALL_DIR } else { ".\ChaturaDarshan" }
+
+if ($PSScriptRoot -and (Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) "docker-compose.yml"))) {
+    Set-Location (Split-Path -Parent $PSScriptRoot)
+} elseif (-not ((Test-Path ".\docker-compose.yml") -and (Test-Path ".\backend"))) {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        Write-Host "[ERROR] git is required to download ChaturaDarshan. Please install git and re-run." -ForegroundColor Red
+        exit 1
+    }
+    if (Test-Path (Join-Path $InstallDir ".git")) {
+        Write-Host "[INFO] Existing repository found in $InstallDir — updating ($Branch)..." -ForegroundColor Cyan
+        Set-Location $InstallDir
+        try { git pull --ff-only origin $Branch } catch {}
+    } else {
+        Write-Host "[INFO] Cloning ChaturaDarshan ($Branch) into $InstallDir..." -ForegroundColor Cyan
+        git clone -b $Branch $RepoUrl $InstallDir
+        Set-Location $InstallDir
+    }
+}
 
 Write-Host "================================================================" -ForegroundColor Cyan
 Write-Host "  ChaturaDarshan — Docker Installation Wizard" -ForegroundColor Cyan

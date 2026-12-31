@@ -2,11 +2,13 @@
 set -euo pipefail
 
 # ChaturaDarshan Interactive Docker Installer (macOS Bash 3.2+ & Linux)
-# Works whether invoked as ./scripts/install.sh or from inside scripts/.
+# Supports both:
+#   curl -fsSL https://raw.githubusercontent.com/ItsAkshayR/ChaturaDarshan/dev/scripts/install.sh | bash
+#   ./scripts/install.sh
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-cd "$REPO_ROOT"
+CD_REPO_URL="${CD_REPO_URL:-https://github.com/ItsAkshayR/ChaturaDarshan.git}"
+CD_BRANCH="${CD_BRANCH:-dev}"
+CD_INSTALL_DIR="${CD_INSTALL_DIR:-./ChaturaDarshan}"
 
 # --- Styling (OpenClaw-inspired clean TUI) ---
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
@@ -29,6 +31,44 @@ is_yes() {
     *) return 1 ;;
   esac
 }
+
+# Read from /dev/tty when piped (e.g. curl ... | bash) so interactive prompts still work.
+prompt_read() {
+  local __var="$1"
+  local __val=""
+  if [[ -t 0 ]]; then
+    IFS= read -r __val || true
+  elif [[ -e /dev/tty ]]; then
+    IFS= read -r __val < /dev/tty || true
+  fi
+  printf -v "$__var" '%s' "$__val"
+}
+
+# Locate or clone the repository automatically
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+  if [[ -f "${REPO_ROOT}/docker-compose.yml" ]]; then
+    cd "$REPO_ROOT"
+  fi
+fi
+
+if [[ ! -f "./docker-compose.yml" || ! -d "./backend" ]]; then
+  if ! command -v git >/dev/null 2>&1; then
+    echo "${C_RED}✗${C_RESET}  git is required to download ChaturaDarshan. Please install git and re-run."
+    exit 1
+  fi
+  if [[ -d "${CD_INSTALL_DIR}/.git" ]]; then
+    echo "${C_CYAN}•${C_RESET}  Existing repository found in ${CD_INSTALL_DIR} — updating (${CD_BRANCH})..."
+    cd "$CD_INSTALL_DIR"
+    git pull --ff-only origin "$CD_BRANCH" || true
+  else
+    echo "${C_CYAN}•${C_RESET}  Cloning ChaturaDarshan (${CD_BRANCH}) into ${CD_INSTALL_DIR}..."
+    git clone -b "$CD_BRANCH" "$CD_REPO_URL" "$CD_INSTALL_DIR"
+    cd "$CD_INSTALL_DIR"
+  fi
+fi
 
 section() {
   echo ""
@@ -79,13 +119,13 @@ configure_ollama_host() {
   echo "${C_MUTED}│${C_RESET}  ${C_BOLD}2)${C_RESET} Separate server     ${C_DIM}Connect to another machine on your LAN via URL${C_RESET}"
   echo "${C_MUTED}│${C_RESET}"
   printf "${C_INDIGO}└─${C_RESET} Where will Ollama run? ${C_MUTED}[1/2, default: 1]${C_RESET}: "
-  read -r HOST_CHOICE
+  prompt_read HOST_CHOICE
   HOST_CHOICE="${HOST_CHOICE:-1}"
 
   if [[ "$HOST_CHOICE" == "2" ]]; then
     echo ""
     printf "${C_INDIGO}└─${C_RESET} Enter remote Ollama URL ${C_MUTED}(e.g. http://192.168.1.50:11434)${C_RESET}: "
-    read -r REMOTE_URL
+    prompt_read REMOTE_URL
     REMOTE_URL="${REMOTE_URL%/}"
     if [[ -z "$REMOTE_URL" ]]; then
       fail "Remote Ollama URL cannot be empty."
@@ -102,7 +142,7 @@ configure_ollama_host() {
   if ! command -v ollama >/dev/null 2>&1; then
     warn "Ollama is not installed on this machine."
     printf "${C_INDIGO}└─${C_RESET} Install Ollama now? ${C_MUTED}[Y/n]${C_RESET}: "
-    read -r DO_INSTALL
+    prompt_read DO_INSTALL
     DO_INSTALL="${DO_INSTALL:-Y}"
     if is_yes "$DO_INSTALL"; then
       if [[ "$(uname -s)" == "Darwin" ]] && command -v brew >/dev/null 2>&1; then
@@ -139,7 +179,7 @@ configure_ollama_host() {
   else
     warn "Model ${C_BOLD}${model}${C_RESET} is not downloaded yet."
     printf "${C_INDIGO}└─${C_RESET} Download ${C_BOLD}${model}${C_RESET} now (${C_CYAN}ollama pull ${model}${C_RESET})? ${C_MUTED}[Y/n]${C_RESET}: "
-    read -r DO_PULL
+    prompt_read DO_PULL
     DO_PULL="${DO_PULL:-Y}"
     if is_yes "$DO_PULL"; then
       echo ""
@@ -190,7 +230,7 @@ echo "${C_MUTED}│${C_RESET}     Pros/Cons:  Instant install & zero AI overhead
 echo "${C_MUTED}│${C_RESET}                 is auto-enabled; visual filters are disabled (manual editor works)."
 echo "${C_MUTED}│${C_RESET}"
 printf "${C_INDIGO}└─${C_RESET} Select mode ${C_MUTED}[1/2/3, default: 2]${C_RESET}: "
-read -r CHOICE
+prompt_read CHOICE
 CHOICE="${CHOICE:-2}"
 
 mkdir -p data/config data/media/Movies data/media/TV data/downloads
@@ -230,7 +270,13 @@ case "$CHOICE" in
     ;;
 esac
 
+COMPOSE_PROFILES_VAL=""
+if [[ "$AI_MODE" == "high" || "$AI_MODE" == "low" ]]; then
+  COMPOSE_PROFILES_VAL="ai"
+fi
+
 cat > .env <<EOF
+COMPOSE_PROFILES=${COMPOSE_PROFILES_VAL}
 CD_PORT=8080
 CD_HW_ACCEL=auto
 CD_AI_MODE=${AI_MODE}

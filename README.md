@@ -56,23 +56,20 @@ During first-login onboarding (and anytime in **Settings**), users pick an actio
 
 ## Fast Docker Installation (All Operating Systems)
 
-```bash
-git clone https://github.com/ItsAkshayR/ChaturaDarshan.git
-cd ChaturaDarshan
-```
+No manual `git clone` needed — the installer automatically downloads ChaturaDarshan into `./ChaturaDarshan`, verifies Docker & Compose, checks local/remote Ollama and model downloads, writes `.env`, and starts the stack:
 
 **Linux / macOS:**
 ```bash
-chmod +x scripts/install.sh
-./scripts/install.sh
+curl -fsSL https://raw.githubusercontent.com/ItsAkshayR/ChaturaDarshan/dev/scripts/install.sh | bash
 ```
 
 **Windows (PowerShell):**
 ```powershell
-.\scripts\install.ps1
+irm https://raw.githubusercontent.com/ItsAkshayR/ChaturaDarshan/dev/scripts/install.ps1 | iex
 ```
 
-Both wizards automatically verify Docker & Compose, present the 3 tiers above, check local/remote Ollama and model downloads, write `.env`, and start the stack. Open **`http://localhost:8080`** to create your Admin account!
+Open **`http://localhost:8080`** once complete to create your Admin account!
+*(If you prefer to clone manually first, `git clone -b dev https://github.com/ItsAkshayR/ChaturaDarshan.git` and run `./scripts/install.sh` or `.\scripts\install.ps1`.)*
 
 ### Updating Existing Docker Installations
 
