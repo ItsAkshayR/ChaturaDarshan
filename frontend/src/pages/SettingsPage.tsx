@@ -41,6 +41,8 @@ export function SettingsPage() {
   const [aiEngine, setAiEngine] = useState<'onnx' | 'hybrid' | 'ollama' | 'external' | 'none'>('ollama');
   const [gridSize, setGridSize] = useState<string>('3');
   const [aiConcurrency, setAiConcurrency] = useState<string>('2');
+  const [aiExtractConcurrency, setAiExtractConcurrency] = useState<string>('2');
+  const [aiJobConcurrency, setAiJobConcurrency] = useState<string>('1');
   const [sceneThreshold, setSceneThreshold] = useState('0.22');
   const [confidenceThreshold, setConfidenceThreshold] = useState('0.65');
   const [flashThreshold, setFlashThreshold] = useState('45');
@@ -102,6 +104,8 @@ export function SettingsPage() {
       const gs = Number(s.settings.ai_grid_size || '3');
       setGridSize(Number.isFinite(gs) && gs >= 1 && gs <= 10 ? String(Math.floor(gs)) : '3');
       setAiConcurrency(s.settings.ai_concurrency || '2');
+      setAiExtractConcurrency(s.settings.ai_extract_concurrency || '2');
+      setAiJobConcurrency(s.settings.ai_job_concurrency || '1');
       setSceneThreshold(s.settings.ai_scene_threshold || '0.22');
       setConfidenceThreshold(s.settings.ai_confidence_threshold || '0.65');
       setFlashThreshold(s.settings.ai_flash_threshold || '45');
@@ -177,6 +181,7 @@ export function SettingsPage() {
         ai_engine: aiEngine,
         ai_grid_size: gridSize,
         ai_concurrency: aiConcurrency,
+        ai_extract_concurrency: aiExtractConcurrency,
         ai_scene_threshold: sceneThreshold,
         ai_confidence_threshold: confidenceThreshold,
         ai_flash_threshold: flashThreshold,
@@ -188,6 +193,21 @@ export function SettingsPage() {
       flash('AI engine, model & integration settings saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save integrations');
+    }
+  };
+
+  const onSaveParallelism = async (e: FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.updateSettings({
+        ai_job_concurrency: aiJobConcurrency,
+        ai_extract_concurrency: aiExtractConcurrency,
+        ai_concurrency: aiConcurrency,
+      });
+      await loadAll();
+      flash('Parallelism & performance settings saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save parallelism settings');
     }
   };
 
@@ -647,19 +667,7 @@ export function SettingsPage() {
                   <span>{showAdvancedAI ? 'Hide' : 'Show'}</span>
                 </button>
                 {showAdvancedAI && (
-                  <div className="grid grid-cols-1 gap-3 border-t border-zinc-200 p-3 dark:border-zinc-800 sm:grid-cols-5">
-                    <div>
-                      <label className="mb-1 block text-[11px] text-zinc-500">Parallel Workers (1–8)</label>
-                      <input
-                        type="number"
-                        min="1"
-                        max="8"
-                        value={aiConcurrency}
-                        onChange={(e) => setAiConcurrency(e.target.value)}
-                        title="Concurrent ONNX / Ollama / External API workers (Flashing lights & subtitles also run in parallel)"
-                        className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-1.5 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                      />
-                    </div>
+                  <div className="grid grid-cols-1 gap-3 border-t border-zinc-200 p-3 dark:border-zinc-800 sm:grid-cols-4">
                     <div>
                       <label className="mb-1 block text-[11px] text-zinc-500">Confidence Threshold (0.3–0.95)</label>
                       <input
@@ -740,6 +748,85 @@ export function SettingsPage() {
               </div>
             </div>
               </>
+            )}
+          </section>
+
+          <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60 space-y-4">
+            <button
+              type="button"
+              onClick={() => toggleSection('parallelism')}
+              className="flex w-full items-center justify-between text-left"
+            >
+              <span className="flex items-center gap-2 text-sm font-semibold">
+                {openSections.parallelism ? <ChevronDown className="h-4 w-4 text-indigo-400" /> : <ChevronRight className="h-4 w-4 text-indigo-400" />}
+                <RefreshCw className="h-4 w-4 text-indigo-400" />
+                Parallelism &amp; Performance
+              </span>
+              <span className="text-xs text-zinc-500">
+                Jobs: {aiJobConcurrency}x · Extract: {aiExtractConcurrency}x · AI: {aiConcurrency}x · {openSections.parallelism ? 'Hide' : 'Show'}
+              </span>
+            </button>
+            {openSections.parallelism && (
+              <form onSubmit={onSaveParallelism} className="space-y-4">
+                <p className="text-xs text-zinc-500">
+                  Tune parallel workers to match your server&apos;s CPU, RAM, and GPU. Higher values speed up analysis, while lower values prevent crashes on modest hardware. (TMDB metadata lookups stay sequential to protect your API key.)
+                </p>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-500">
+                      Concurrent Video Jobs (1–4)
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="4"
+                      value={aiJobConcurrency}
+                      onChange={(e) => setAiJobConcurrency(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      Keep at <code>1</code> for local Ollama/ONNX; use <code>2–4</code> for External API or No-AI.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-500">
+                      FFmpeg Frame &amp; Flash Workers (1–8)
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="8"
+                      value={aiExtractConcurrency}
+                      onChange={(e) => setAiExtractConcurrency(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      Splits Flashing Lights &amp; Key Frame extraction across parallel CPU chunks.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-500">
+                      AI / VLM Workers (1–8)
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="8"
+                      value={aiConcurrency}
+                      onChange={(e) => setAiConcurrency(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      Parallel ONNX scoring, VLM grid batches, and Step-2 sub-category checks.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500">
+                    Save Parallelism Settings
+                  </button>
+                </div>
+              </form>
             )}
           </section>
 

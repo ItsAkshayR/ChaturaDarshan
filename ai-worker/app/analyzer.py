@@ -149,41 +149,76 @@ def detect_flashing_lights(
     threshold: float = 45.0,
     job_id: str = "",
     runtime_ms: int = 0,
+    extract_concurrency: int = 2,
 ) -> list[dict[str, Any]]:
     """Uses FFmpeg signalstats metadata to detect rapid luminance swings (strobe/flashing lights)."""
-    set_job_progress(job_id, 12.0, "Scanning flashing lights...")
-    cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
-        "-i", video_path,
-        "-vf", "scale=160:-1,fps=4,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
-        "-f", "null", "-",
-    ]
+    total_sec = (runtime_ms / 1000.0) if runtime_ms > 0 else 0.0
+    n_workers = max(1, min(8, int(extract_concurrency))) if total_sec >= 30.0 else 1
+    set_job_progress(job_id, 12.0, f"Scanning flashing lights ({n_workers}x)..." if n_workers > 1 else "Scanning flashing lights...")
+
+    lock = threading.Lock()
+    worker_pts: dict[int, float] = {}
+
+    def _run_flash_chunk(w_idx: int, start_s: float, dur_s: float) -> list[tuple[float, float]]:
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+        if n_workers > 1:
+            cmd.extend(["-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}"])
+        cmd.extend([
+            "-threads", "1" if n_workers > 1 else "0",
+            "-i", video_path,
+            "-vf", "scale=160:-1,fps=4,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
+            "-f", "null", "-",
+        ])
+        local_samples: list[tuple[float, float]] = []
+        cur_t = start_s
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if is_job_canceled(job_id):
+                    proc.terminate()
+                    break
+                if "pts_time:" in line:
+                    try:
+                        rel_t = float(line.split("pts_time:")[1].strip().split()[0])
+                        cur_t = start_s + rel_t
+                        if total_sec > 0:
+                            with lock:
+                                worker_pts[w_idx] = rel_t
+                                done_sec = sum(worker_pts.values())
+                                set_job_progress(
+                                    job_id,
+                                    12.0 + min(1.0, done_sec / total_sec) * 10.0,
+                                    f"Scanning flashing lights ({n_workers}x)..." if n_workers > 1 else "Scanning flashing lights...",
+                                )
+                    except Exception:
+                        pass
+                elif "lavfi.signalstats.YAVG=" in line:
+                    try:
+                        yavg = float(line.split("=")[1].strip())
+                        local_samples.append((cur_t, yavg))
+                    except Exception:
+                        pass
+            proc.wait(timeout=30)
+        except Exception:
+            return []
+        return local_samples
+
     samples: list[tuple[float, float]] = []
-    cur_t = 0.0
-    total_sec = max(1.0, runtime_ms / 1000.0) if runtime_ms > 0 else 0.0
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            if is_job_canceled(job_id):
-                proc.terminate()
-                break
-            if "pts_time:" in line:
+    if n_workers == 1:
+        samples = _run_flash_chunk(0, 0.0, total_sec)
+    else:
+        chunk_len = total_sec / n_workers
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futs = [pool.submit(_run_flash_chunk, w, w * chunk_len, chunk_len + 0.25) for w in range(n_workers)]
+            for fut in as_completed(futs):
+                if is_job_canceled(job_id):
+                    break
                 try:
-                    cur_t = float(line.split("pts_time:")[1].strip().split()[0])
-                    if total_sec > 0:
-                        set_job_progress(job_id, 12.0 + min(1.0, cur_t / total_sec) * 10.0, "Scanning flashing lights...")
+                    samples.extend(fut.result())
                 except Exception:
-                    pass
-            elif "lavfi.signalstats.YAVG=" in line:
-                try:
-                    yavg = float(line.split("=")[1].strip())
-                    samples.append((cur_t, yavg))
-                except Exception:
-                    pass
-        proc.wait(timeout=30)
-    except Exception:
-        return []
+                    continue
+        samples.sort(key=lambda pair: pair[0])
 
     flash_hits: list[int] = []
     for i in range(1, len(samples)):
@@ -294,9 +329,12 @@ def _extract_candidate_frames(
     scene_threshold: float,
     job_id: str = "",
     runtime_ms: int = 0,
+    extract_concurrency: int = 2,
 ) -> tuple[list[Path], list[float]]:
-    set_job_progress(job_id, 22.0, "Extracting key frames...")
-    out_pat = os.path.join(tmp_dir, "chunk_%06d.jpg")
+    total_sec = (runtime_ms / 1000.0) if runtime_ms > 0 else 0.0
+    est_total = max(1, int(total_sec / max(1, interval_sec))) if total_sec > 0 else 0
+    n_workers = max(1, min(8, int(extract_concurrency))) if total_sec >= 30.0 else 1
+
     if scene_threshold > 0:
         vf = (
             f"select='gt(scene,{scene_threshold:.2f})+isnan(prev_selected_t)+gte(t-prev_selected_t,{interval_sec})',"
@@ -310,31 +348,84 @@ def _extract_candidate_frames(
             "scale=384:-1,"
             "showinfo"
         )
-    cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "info",
-        "-i", video_path,
-        "-vf", vf,
-        "-vsync", "vfr",
-        "-q:v", "6",
-        out_pat,
-    ]
-    pts_times: list[float] = []
-    total_sec = max(1.0, runtime_ms / 1000.0) if runtime_ms > 0 else 0.0
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    assert proc.stderr is not None
-    for line in proc.stderr:
-        if is_job_canceled(job_id):
-            proc.terminate()
-            break
-        if "pts_time:" in line:
-            m = re.search(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)", line)
-            if m:
-                t_sec = float(m.group(1))
-                pts_times.append(t_sec)
-                if total_sec > 0:
-                    set_job_progress(job_id, 22.0 + min(1.0, t_sec / total_sec) * 14.0, "Extracting key frames...")
-    proc.wait(timeout=30)
-    frames = sorted(Path(tmp_dir).glob("chunk_*.jpg"))
+
+    lock = threading.Lock()
+    extracted_count = 0
+    worker_pts: dict[int, float] = {}
+
+    def _stage_text() -> str:
+        w_tag = f", {n_workers}x" if n_workers > 1 else ""
+        if est_total > 0:
+            denom = max(est_total, extracted_count)
+            return f"Extracting key frames ({extracted_count}/~{denom}{w_tag})..."
+        return f"Extracting key frames ({extracted_count}{w_tag})..."
+
+    set_job_progress(job_id, 22.0, _stage_text())
+
+    def _run_chunk(w_idx: int, start_s: float, dur_s: float) -> list[tuple[float, Path]]:
+        nonlocal extracted_count
+        prefix = f"part{w_idx:02d}_"
+        out_pat = os.path.join(tmp_dir, f"{prefix}%06d.jpg")
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "info"]
+        if n_workers > 1:
+            cmd.extend(["-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}"])
+        cmd.extend([
+            "-threads", "1" if n_workers > 1 else "0",
+            "-i", video_path,
+            "-vf", vf,
+            "-vsync", "vfr",
+            "-q:v", "6",
+            out_pat,
+        ])
+        local_pts: list[float] = []
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            if is_job_canceled(job_id):
+                proc.terminate()
+                break
+            if "pts_time:" in line:
+                m = re.search(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)", line)
+                if m:
+                    rel_t = float(m.group(1))
+                    abs_t = start_s + rel_t
+                    local_pts.append(abs_t)
+                    with lock:
+                        extracted_count += 1
+                        worker_pts[w_idx] = rel_t
+                        if total_sec > 0:
+                            done_sec = sum(worker_pts.values())
+                            pct = 22.0 + min(1.0, done_sec / total_sec) * 14.0
+                            set_job_progress(job_id, pct, _stage_text())
+        proc.wait(timeout=30)
+        chunk_files = sorted(Path(tmp_dir).glob(f"{prefix}*.jpg"))
+        pairs: list[tuple[float, Path]] = []
+        for idx, fpath in enumerate(chunk_files):
+            t_val = local_pts[idx] if idx < len(local_pts) else (start_s + idx * interval_sec)
+            pairs.append((t_val, fpath))
+        return pairs
+
+    all_pairs: list[tuple[float, Path]] = []
+    if n_workers == 1:
+        all_pairs = _run_chunk(0, 0.0, total_sec)
+    else:
+        chunk_len = total_sec / n_workers
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futures = [
+                pool.submit(_run_chunk, w, w * chunk_len, chunk_len + 0.05)
+                for w in range(n_workers)
+            ]
+            for fut in as_completed(futures):
+                if is_job_canceled(job_id):
+                    break
+                try:
+                    all_pairs.extend(fut.result())
+                except Exception:
+                    continue
+
+    all_pairs.sort(key=lambda pair: (pair[0], str(pair[1])))
+    pts_times = [p[0] for p in all_pairs]
+    frames = [p[1] for p in all_pairs]
     return frames, pts_times
 
 
@@ -495,9 +586,11 @@ def classify_visual_frames(
     job_id: str = "",
     runtime_ms: int = 0,
     concurrency: int = 2,
+    extract_concurrency: int = 2,
 ) -> list[dict[str, Any]]:
     grid_size = max(1, min(10, int(grid_size)))
     concurrency = max(1, min(8, int(concurrency)))
+    extract_concurrency = max(1, min(8, int(extract_concurrency)))
     vlm_provider = "external" if (ai_engine == "external" or (ai_engine == "hybrid" and external_url)) else "ollama"
     needs_vlm = ai_engine in ("ollama", "external", "hybrid")
 
@@ -515,7 +608,10 @@ def classify_visual_frames(
 
     segments: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="cd-ai-") as tmp:
-        frames, pts_times = _extract_candidate_frames(video_path, tmp, interval_sec, scene_threshold, job_id=job_id, runtime_ms=runtime_ms)
+        frames, pts_times = _extract_candidate_frames(
+            video_path, tmp, interval_sec, scene_threshold,
+            job_id=job_id, runtime_ms=runtime_ms, extract_concurrency=extract_concurrency,
+        )
         total_frames = max(1, len(frames))
         set_job_progress(job_id, 36.0, f"Extracted {len(frames)} frames")
 
@@ -614,24 +710,40 @@ def classify_visual_frames(
                         except Exception:
                             continue
 
-                for frame_idx, cat, conf, note in hits:
-                    if is_job_canceled(job_id):
-                        break
+                def _refine_hit(hit: tuple[int, str, float, str]) -> dict[str, Any]:
+                    frame_idx, cat, conf, note = hit
                     subcat = ""
                     valid_subs = {s["id"] for s in CATEGORY_MAP[cat]["subcategories"]}
                     single_b64 = base64.b64encode(frames[frame_idx].read_bytes()).decode("ascii")
-                    d2 = _call_vlm_json(
-                        client, vlm_provider, ollama_url, ollama_model,
-                        external_url, external_key, external_model,
-                        _build_sub_prompt(cat), single_b64, max_tokens=90,
-                    )
+                    with httpx.Client(timeout=90.0) as sub_client:
+                        d2 = _call_vlm_json(
+                            sub_client, vlm_provider, ollama_url, ollama_model,
+                            external_url, external_key, external_model,
+                            _build_sub_prompt(cat), single_b64, max_tokens=90,
+                        )
                     cand = str(d2.get("subcategory", ""))
                     if cand in valid_subs:
                         subcat = cand
                     if d2.get("note"):
                         note = str(d2.get("note", ""))
                     src = "hybrid_ai" if ai_engine == "hybrid" else ("external_ai" if vlm_provider == "external" else "local_ai")
-                    out_segs.append(_make_segment(frame_idx, pts_times, interval_sec, cat, subcat, conf, src, note))
+                    return _make_segment(frame_idx, pts_times, interval_sec, cat, subcat, conf, src, note)
+
+                if len(hits) == 1 or concurrency <= 1:
+                    for hit in hits:
+                        if is_job_canceled(job_id):
+                            break
+                        out_segs.append(_refine_hit(hit))
+                elif hits:
+                    with ThreadPoolExecutor(max_workers=min(len(hits), concurrency)) as sub_pool:
+                        sub_futs = [sub_pool.submit(_refine_hit, hit) for hit in hits]
+                        for sf in as_completed(sub_futs):
+                            if is_job_canceled(job_id):
+                                break
+                            try:
+                                out_segs.append(sf.result())
+                            except Exception:
+                                continue
 
             with batch_lock:
                 completed_batches += 1
@@ -686,6 +798,7 @@ def analyze_video(
     ai_engine: str = "",
     grid_size: int = 0,
     concurrency: int = 0,
+    extract_concurrency: int = 0,
     scene_threshold: float = -1.0,
     confidence_threshold: float = 0.0,
     flash_threshold: float = 0.0,
@@ -707,6 +820,7 @@ def analyze_video(
     raw_grid = grid_size if grid_size > 0 else int(os.getenv("AI_GRID_SIZE", "3"))
     eff_grid = max(1, min(10, raw_grid))
     eff_concurrency = max(1, min(8, concurrency if concurrency > 0 else int(os.getenv("AI_CONCURRENCY", "2"))))
+    eff_extract = max(1, min(8, extract_concurrency if extract_concurrency > 0 else int(os.getenv("AI_EXTRACT_CONCURRENCY", "2"))))
     eff_scene = scene_threshold if scene_threshold >= 0 else float(os.getenv("SCENE_THRESHOLD", "0.22"))
 
     engine = (ai_engine or os.getenv("AI_ENGINE", "")).strip().lower()
@@ -722,7 +836,7 @@ def analyze_video(
         set_job_progress(job_id, 11.0, "Running flash, subtitle & AI scans in parallel...")
         segments: list[dict[str, Any]] = []
         with ThreadPoolExecutor(max_workers=3) as pool:
-            f_flash = pool.submit(detect_flashing_lights, video_path, flash_thresh, job_id, runtime_ms)
+            f_flash = pool.submit(detect_flashing_lights, video_path, flash_thresh, job_id, runtime_ms, eff_extract)
             f_subs = pool.submit(scan_sidecar_subtitles, video_path, wordlist)
             f_vis = None
             if engine in ("onnx", "hybrid", "ollama", "external"):
@@ -742,6 +856,7 @@ def analyze_video(
                     job_id=job_id,
                     runtime_ms=runtime_ms,
                     concurrency=eff_concurrency,
+                    extract_concurrency=eff_extract,
                 )
             segments.extend(f_flash.result())
             segments.extend(f_subs.result())

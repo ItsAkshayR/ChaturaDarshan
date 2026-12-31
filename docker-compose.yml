@@ -15,6 +15,7 @@ services:
       - CD_HW_ACCEL=${CD_HW_ACCEL:-auto}
       - CD_AI_MODE=${CD_AI_MODE:-none}
       - CD_AI_WORKER_URL=${CD_AI_WORKER_URL:-}
+      - CD_JOB_CONCURRENCY=${CD_JOB_CONCURRENCY:-1}
       # Optional: seed initial admin account on first startup instead of web setup wizard:
       # - CD_ADMIN_USER=admin
       # - CD_ADMIN_PASSWORD=change-me-please
@@ -36,6 +37,8 @@ services:
       - FLASH_DELTA_THRESHOLD=${FLASH_DELTA_THRESHOLD:-45}
       - CONFIDENCE_THRESHOLD=${CONFIDENCE_THRESHOLD:-0.65}
       - SAMPLE_INTERVAL_SEC=${SAMPLE_INTERVAL_SEC:-4}
+      - AI_CONCURRENCY=${AI_CONCURRENCY:-2}
+      - AI_EXTRACT_CONCURRENCY=${AI_EXTRACT_CONCURRENCY:-2}
       - OLLAMA_URL=${OLLAMA_URL:-}
       - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5vl:3b}
     volumes:

@@ -11,9 +11,11 @@
 ## Key Features
 
 - **Real-Time Scene Filtering:** Automatically **Skip**, **Blackout**, **Blur**, **Mute**, or combine **Blackout/Blur + Mute** at millisecond accuracy during playback.
-- **Portable `.filter.json` Sidecars:** Each video stores a `.filter.json` manifest right next to the file (`1:1`), plus a built-in **Timestamp Editor** and **Admin PIN-gated Preview & AI False-Positive Re-Check**.
-- **Flexible AI Detection Engines:** Run fast **CPU-only ONNX** (~1 min/movie), **Hybrid (ONNX + Grid-Batched VLM)**, **Local Ollama VLM**, **External Vision API** (OpenAI / Gemini / OpenRouter / vLLM), or **No AI (Transcript-only)**.
-- **Universal Streaming:** On-the-fly **FFmpeg** HLS transcoding & Direct Play for MKV, MP4, AVI, HEVC, and AV1, with SRT/VTT subtitles, full-movie duration seekbar, and live **"Ends at"** clock.
+- **Portable `.filter.json` & Pre-Playback Engine Picker:** Each video stores a `.filter.json` sidecar (`1:1`). Pick or switch AI engines right before playback (old `.filter.json` is replaced while playback stays locked until ready). Non-admin users cannot play media without a `.filter.json` present.
+- **Admin Curation & Safety:** Built-in **Timestamp Editor**, **Admin PIN-gated Unfiltered Preview** (with dismissible **Skip Scene** button), and **AI False-Positive Re-Check**.
+- **Flexible & Parallel AI Detection:** Run **CPU-only ONNX** (~1 min/movie), **Hybrid (ONNX + Grid-Batched VLM)**, **Local Ollama VLM**, **External Vision API** (OpenAI / Gemini / OpenRouter / vLLM), or **No AI**. Flashing lights, subtitles, FFmpeg frame extraction (`1–8` workers), and ONNX/VLM scoring (`1–8` workers) all run in parallel.
+- **Live Job Progress & AI Brain Stats:** Real-time progress bars with fractional `%`, live frame counts (`extracted/~total`), **Kill / Restart / Delete** controls, and a collapsible **AI Brain & Scene Stats** box to compare engines across all 12 categories and sub-categories.
+- **Universal Streaming & Library Controls:** On-the-fly **FFmpeg** HLS transcoding & Direct Play (MKV, MP4, AVI, HEVC, AV1), SRT/VTT subtitles, full-movie duration seekbar, live **"Ends at"** clock, and **Continue Watching** quick-remove.
 - **Built-In Torrent & Magnet Downloader:** Sequential download dashboard with configurable seeding policies (`Off`, `Seed Until Complete`, `Keep Seeding`). AI filtering only runs after 100% completion.
 - **Multi-User & Family Safe:** Admin & User accounts, Quick Relogin PINs, Dark/Light themes, and D-pad/TV-friendly navigation.
 
@@ -21,7 +23,7 @@
 
 ## AI Engine Modes & Hardware Requirements
 
-You can switch AI engines, **Grid Batching** (`3×3`, `2×2`, or `1×1` gridless), and thresholds anytime in **Settings**:
+You can switch AI engines, **Grid Batching** (`1×1` gridless up to `10×10`), **Parallel Workers**, and thresholds anytime in **Settings**:
 
 | Engine Mode | How It Works | Min Hardware | Typical Speed (2h Movie) | Best For |
 | :--- | :--- | :--- | :--- | :--- |
@@ -101,7 +103,9 @@ ChaturaDarshan includes a responsive TV/D-pad friendly web UI and a minimal Andr
 | `CD_PORT` | `8080` | Host port for the web UI and API |
 | `CD_AI_MODE` | `none` | UI tier (`high`, `low`, `none`) |
 | `AI_ENGINE` | *(auto)* | `onnx`, `hybrid`, `ollama`, `external`, or `none` |
-| `AI_GRID_SIZE` | `3` | VLM grid batching (`3` = 3×3, `2` = 2×2, `1` = gridless) |
+| `AI_GRID_SIZE` | `3` | VLM grid batching (`1` = 1×1 gridless up to `10` = 10×10) |
+| `AI_CONCURRENCY` | `2` | Parallel ONNX / Ollama / External API workers (`1`–`8`) |
+| `AI_EXTRACT_CONCURRENCY` | `2` | Parallel FFmpeg key-frame extraction workers (`1`–`8`) |
 | `SAMPLE_INTERVAL_SEC` | `2` | Max seconds between sampled frames |
 | `SCENE_THRESHOLD` | `0.22` | FFmpeg scene-change sensitivity (`0` = fixed interval) |
 | `CONFIDENCE_THRESHOLD` | `0.65` | Minimum confidence (`0.30`–`0.95`) to flag a scene |

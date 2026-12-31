@@ -163,6 +163,9 @@ $aiWorkerUrl = ""
 $script:ollamaUrl = ""
 $ollamaModel = "qwen2.5vl:3b"
 $sampleInterval = "3"
+$aiConcurrency = "1"
+$aiExtractConcurrency = "2"
+$jobConcurrency = "2"
 $profiles = @()
 
 switch ($choice) {
@@ -171,6 +174,9 @@ switch ($choice) {
         $aiWorkerUrl = "http://ai-worker:8000"
         $ollamaModel = "qwen2.5vl:7b"
         $sampleInterval = "2"
+        $aiConcurrency = "2"
+        $aiExtractConcurrency = "4"
+        $jobConcurrency = "1"
         $profiles = @("--profile", "ai")
         Configure-OllamaHost $ollamaModel
     }
@@ -179,6 +185,9 @@ switch ($choice) {
         $aiWorkerUrl = "http://ai-worker:8000"
         $ollamaModel = "qwen2.5vl:3b"
         $sampleInterval = "3"
+        $aiConcurrency = "1"
+        $aiExtractConcurrency = "2"
+        $jobConcurrency = "1"
         $profiles = @("--profile", "ai")
         Configure-OllamaHost $ollamaModel
     }
@@ -186,6 +195,9 @@ switch ($choice) {
         $aiMode = "none"
         $aiWorkerUrl = ""
         $script:ollamaUrl = ""
+        $aiConcurrency = "1"
+        $aiExtractConcurrency = "2"
+        $jobConcurrency = "2"
     }
     default {
         Write-Host "[ERROR] Invalid selection: $choice" -ForegroundColor Red
@@ -198,9 +210,12 @@ CD_PORT=8080
 CD_HW_ACCEL=auto
 CD_AI_MODE=$aiMode
 CD_AI_WORKER_URL=$aiWorkerUrl
+CD_JOB_CONCURRENCY=$jobConcurrency
 OLLAMA_URL=$($script:ollamaUrl)
 OLLAMA_MODEL=$ollamaModel
 SAMPLE_INTERVAL_SEC=$sampleInterval
+AI_CONCURRENCY=$aiConcurrency
+AI_EXTRACT_CONCURRENCY=$aiExtractConcurrency
 FLASH_DELTA_THRESHOLD=45
 CONFIDENCE_THRESHOLD=0.65
 "@ | Set-Content -Path ".env" -Encoding UTF8

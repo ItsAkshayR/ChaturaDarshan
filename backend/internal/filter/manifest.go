@@ -406,13 +406,64 @@ func (r *JobRunner) RestartJob(ctx context.Context, jobID string) (string, error
 	return r.Enqueue(ctx, fileID)
 }
 
+func (r *JobRunner) maxConcurrentJobs() int {
+	v := r.aiSetting("ai_job_concurrency")
+	if v == "" {
+		v = os.Getenv("CD_JOB_CONCURRENCY")
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(v))
+	if n < 1 {
+		return 1
+	}
+	if n > 4 {
+		return 4
+	}
+	return n
+}
+
 func (r *JobRunner) loop() {
+	var activeMu sync.Mutex
+	active := 0
+	doneCh := make(chan struct{}, 16)
+
 	for {
+		activeMu.Lock()
+		curActive := active
+		activeMu.Unlock()
+
+		if curActive >= r.maxConcurrentJobs() {
+			select {
+			case <-r.stopCh:
+				return
+			case <-doneCh:
+				activeMu.Lock()
+				if active > 0 {
+					active--
+				}
+				activeMu.Unlock()
+			}
+			continue
+		}
+
 		select {
 		case <-r.stopCh:
 			return
+		case <-doneCh:
+			activeMu.Lock()
+			if active > 0 {
+				active--
+			}
+			activeMu.Unlock()
 		case jobID := <-r.queue:
-			r.processJob(jobID)
+			activeMu.Lock()
+			active++
+			activeMu.Unlock()
+			go func(id string) {
+				defer func() {
+					doneCh <- struct{}{}
+				}()
+				r.processJob(id)
+			}(jobID)
 		}
 	}
 }
@@ -602,6 +653,7 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath
 	ollamaURL, ollamaModel, sampleInterval := r.ollamaOverrides()
 	gridSize, _ := strconv.Atoi(r.aiSetting("ai_grid_size"))
 	concurrency, _ := strconv.Atoi(r.aiSetting("ai_concurrency"))
+	extractConcurrency, _ := strconv.Atoi(r.aiSetting("ai_extract_concurrency"))
 	sceneThresh, errScene := strconv.ParseFloat(r.aiSetting("ai_scene_threshold"), 64)
 	if errScene != nil {
 		sceneThresh = -1
@@ -627,6 +679,7 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath
 		"ai_engine":            effectiveEngine,
 		"grid_size":            gridSize,
 		"concurrency":          concurrency,
+		"extract_concurrency":  extractConcurrency,
 		"scene_threshold":      sceneThresh,
 		"confidence_threshold": confThresh,
 		"flash_threshold":      flashThresh,
