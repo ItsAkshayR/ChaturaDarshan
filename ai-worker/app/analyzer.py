@@ -7,10 +7,13 @@ import tempfile
 import threading
 import uuid
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+from .onnx_filter import onnx_model_status, score_frame
 
 TAXONOMY_PATH = Path(__file__).with_name("taxonomy.json")
 with TAXONOMY_PATH.open("r", encoding="utf-8") as _tf:
@@ -241,157 +244,346 @@ def scan_sidecar_subtitles(video_path: str, wordlist: list[str]) -> list[dict[st
 
 
 def _build_main_prompt() -> str:
-    cat_lines = "\n".join(f'- "{c["id"]}": {c["label"]} ({c["desc"]})' for c in TAXONOMY["categories"])
+    cat_lines = ", ".join(f'{c["id"]} ({c["label"]})' for c in TAXONOMY["categories"])
     return (
-        "Inspect this video frame for content filtering. Does it depict ANY of these 12 categories?\n"
-        f"{cat_lines}\n"
-        'Reply ONLY as compact JSON: {"category": "none" or one category id above, "confidence": 0.0-1.0, "note": "short reason"}.'
+        f"Filter check. Categories: {cat_lines}.\n"
+        'Reply ONLY JSON: {"category":"none" or id,"confidence":0.0-1.0,"note":"short"}.'
+    )
+
+
+def _build_grid_prompt(n_cells: int) -> str:
+    cat_lines = ", ".join(f'{c["id"]} ({c["label"]})' for c in TAXONOMY["categories"])
+    return (
+        f"Inspect the {n_cells} numbered video cells (1..{n_cells}). Categories: {cat_lines}.\n"
+        'Reply ONLY JSON: {"hits":[{"cell":1,"category":"id","confidence":0.85,"note":"short"}]}. '
+        'If all cells are safe, reply {"hits":[]}.'
     )
 
 
 def _build_sub_prompt(cat_id: str) -> str:
     cat = CATEGORY_MAP[cat_id]
-    sub_lines = "\n".join(f'- "{s["id"]}": {s["label"]} — {s["desc"]}' for s in cat["subcategories"])
+    sub_lines = ", ".join(f'{s["id"]} ({s["label"]})' for s in cat["subcategories"])
     return (
-        f'This frame matched "{cat["label"]}". Pick the single most accurate sub-category:\n'
-        f"{sub_lines}\n"
-        'Reply ONLY as compact JSON: {"subcategory": one id above, "confidence": 0.0-1.0, "note": "short reason"}.'
+        f'Matched "{cat["label"]}". Pick best sub-category from: {sub_lines}.\n'
+        'Reply ONLY JSON: {"subcategory":"id","confidence":0.0-1.0,"note":"short"}.'
     )
 
 
-def classify_chunks_ollama(
+def _extract_candidate_frames(
     video_path: str,
-    ollama_url: str,
-    model: str,
-    interval_sec: int = 2,
-    min_confidence: float = 0.65,
-    job_id: str = "",
-) -> list[dict[str, Any]]:
-    """
-    Divides the video into low-resolution (384px wide) 1-2s chunks:
-      Step 1: Ask Ollama if any of the 12 main categories exist. If "none", move on immediately.
-      Step 2: If hit, ask Ollama for the exact sub-category within that matched category.
-    Works even when videos have no subtitles.
-    """
-    if not ollama_url:
-        return []
-    set_job_progress(job_id, 26)
-    ensure_ollama_model(ollama_url, model)
-    set_job_progress(job_id, 28)
-
-    main_prompt = _build_main_prompt()
-    segments: list[dict[str, Any]] = []
-
-    with tempfile.TemporaryDirectory(prefix="cd-ai-") as tmp:
-        out_pat = os.path.join(tmp, "chunk_%06d.jpg")
-        # Low-resolution (384px) chunk sampling + mpdecimate to skip near-duplicate frames.
-        # showinfo logs exact pts_time for every kept frame so timestamps stay frame-accurate.
+    tmp_dir: str,
+    interval_sec: int,
+    scene_threshold: float,
+) -> tuple[list[Path], list[float]]:
+    out_pat = os.path.join(tmp_dir, "chunk_%06d.jpg")
+    if scene_threshold > 0:
+        vf = (
+            f"select='gt(scene,{scene_threshold:.2f})+isnan(prev_selected_t)+gte(t-prev_selected_t,{interval_sec})',"
+            "scale=384:-1,"
+            "showinfo"
+        )
+    else:
         vf = (
             f"fps=1/{interval_sec},"
             "mpdecimate=hi=768:lo=320:frac=0.33,"
             "scale=384:-1,"
             "showinfo"
         )
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "info",
-            "-i", video_path,
-            "-vf", vf,
-            "-vsync", "vfr",
-            "-q:v", "6",
-            out_pat,
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900, check=False)
-        pts_times: list[float] = []
-        for line in proc.stderr.splitlines():
-            if "pts_time:" in line:
-                m = re.search(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)", line)
-                if m:
-                    pts_times.append(float(m.group(1)))
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "info",
+        "-i", video_path,
+        "-vf", vf,
+        "-vsync", "vfr",
+        "-q:v", "6",
+        out_pat,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900, check=False)
+    pts_times: list[float] = []
+    for line in proc.stderr.splitlines():
+        if "pts_time:" in line:
+            m = re.search(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)", line)
+            if m:
+                pts_times.append(float(m.group(1)))
+    frames = sorted(Path(tmp_dir).glob("chunk_*.jpg"))
+    return frames, pts_times
 
-        frames = sorted(Path(tmp).glob("chunk_*.jpg"))
+
+def _build_grid_image_b64(batch_frames: list[Path], grid_size: int) -> str:
+    if grid_size <= 1 or len(batch_frames) <= 1:
+        return base64.b64encode(batch_frames[0].read_bytes()).decode("ascii")
+
+    from PIL import Image, ImageDraw
+
+    imgs = [Image.open(p).convert("RGB") for p in batch_frames]
+    w, h = imgs[0].size
+    cols = grid_size
+    rows = (len(imgs) + cols - 1) // cols
+    canvas = Image.new("RGB", (w * cols, h * rows), (12, 12, 14))
+    draw = ImageDraw.Draw(canvas)
+
+    for idx, im in enumerate(imgs):
+        r, c = divmod(idx, cols)
+        x, y = c * w, r * h
+        if im.size != (w, h):
+            im = im.resize((w, h), Image.Resampling.BILINEAR)
+        canvas.paste(im, (x, y))
+        label = f" {idx + 1} "
+        draw.rectangle([x + 4, y + 4, x + 28, y + 22], fill=(0, 0, 0))
+        draw.text((x + 8, y + 7), label, fill=(255, 220, 80))
+
+    buf = BytesIO()
+    canvas.save(buf, format="JPEG", quality=82)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _parse_json_loose(text: str) -> dict[str, Any]:
+    raw = (text or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z]*\n?", "", raw)
+        raw = re.sub(r"\n?```$", "", raw).strip()
+    try:
+        return json.loads(raw)
+    except Exception:
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except Exception:
+                return {}
+        return {}
+
+
+def _call_vlm_json(
+    client: httpx.Client,
+    provider: str,
+    ollama_url: str,
+    ollama_model: str,
+    external_url: str,
+    external_key: str,
+    external_model: str,
+    prompt: str,
+    img_b64: str,
+    max_tokens: int = 120,
+) -> dict[str, Any]:
+    if provider == "external" and external_url:
+        base = external_url.rstrip("/")
+        endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if external_key:
+            headers["Authorization"] = f"Bearer {external_key}"
+        resp = client.post(
+            endpoint,
+            headers=headers,
+            json={
+                "model": external_model or "gpt-4o-mini",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                        ],
+                    }
+                ],
+                "temperature": 0,
+                "max_tokens": max_tokens,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        if resp.status_code != 200:
+            return {}
+        content = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "{}")
+        return _parse_json_loose(content)
+
+    if not ollama_url:
+        return {}
+    endpoint = f"{ollama_url.rstrip('/')}/api/generate"
+    resp = client.post(
+        endpoint,
+        json={
+            "model": ollama_model,
+            "prompt": prompt,
+            "images": [img_b64],
+            "stream": False,
+            "format": "json",
+            "keep_alive": "2m",
+            "options": {"num_predict": max_tokens, "temperature": 0},
+        },
+    )
+    if resp.status_code != 200:
+        return {}
+    return _parse_json_loose(resp.json().get("response", "{}"))
+
+
+def _make_segment(
+    idx: int,
+    pts_times: list[float],
+    interval_sec: int,
+    cat: str,
+    subcat: str,
+    conf: float,
+    source: str,
+    note: str,
+) -> dict[str, Any]:
+    pts_sec = pts_times[idx] if idx < len(pts_times) else idx * interval_sec
+    start_ms = int(pts_sec * 1000)
+    if idx + 1 < len(pts_times):
+        next_ms = int(pts_times[idx + 1] * 1000)
+        end_ms = min(next_ms, start_ms + max(interval_sec * 1000, 2000))
+    else:
+        end_ms = start_ms + interval_sec * 1000
+    if end_ms <= start_ms:
+        end_ms = start_ms + interval_sec * 1000
+    return {
+        "id": f"ai_{uuid.uuid4().hex[:8]}",
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "category": cat,
+        "subcategory": subcat,
+        "severity": "high" if conf >= 0.85 else "medium",
+        "confidence": round(conf, 3),
+        "source": source,
+        "note": note[:120],
+    }
+
+
+def classify_visual_frames(
+    video_path: str,
+    ai_engine: str,
+    ollama_url: str,
+    ollama_model: str,
+    external_url: str,
+    external_key: str,
+    external_model: str,
+    interval_sec: int = 2,
+    grid_size: int = 3,
+    scene_threshold: float = 0.22,
+    min_confidence: float = 0.65,
+    job_id: str = "",
+) -> list[dict[str, Any]]:
+    grid_size = max(1, min(3, int(grid_size)))
+    vlm_provider = "external" if (ai_engine == "external" or (ai_engine == "hybrid" and external_url)) else "ollama"
+    needs_vlm = ai_engine in ("ollama", "external", "hybrid")
+
+    if ai_engine == "ollama" and not ollama_url:
+        return []
+    if ai_engine == "external" and not external_url:
+        return []
+    if ai_engine == "hybrid" and not ollama_url and not external_url:
+        ai_engine = "onnx"
+        needs_vlm = False
+
+    if needs_vlm and vlm_provider == "ollama":
+        set_job_progress(job_id, 26)
+        ensure_ollama_model(ollama_url, ollama_model)
+        set_job_progress(job_id, 28)
+
+    segments: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="cd-ai-") as tmp:
+        frames, pts_times = _extract_candidate_frames(video_path, tmp, interval_sec, scene_threshold)
         total_frames = max(1, len(frames))
         set_job_progress(job_id, 30)
+
+        candidate_indices: list[int] = list(range(len(frames)))
+
+        if ai_engine in ("onnx", "hybrid"):
+            prefilter_thresh = max(0.35, min_confidence - 0.25)
+            suspicious_indices: list[int] = []
+            onnx_failed = False
+            for idx, frame in enumerate(frames):
+                if is_job_canceled(job_id):
+                    break
+                pct_end = 94 if ai_engine == "onnx" else 55
+                set_job_progress(job_id, 30 + int(((idx + 1) / total_frames) * (pct_end - 30)))
+                try:
+                    res = score_frame(frame)
+                except Exception:
+                    onnx_failed = True
+                    break
+                cat = res["category"]
+                conf = float(res["confidence"])
+                if ai_engine == "onnx":
+                    if cat in CATEGORY_MAP and conf >= min_confidence:
+                        segments.append(
+                            _make_segment(
+                                idx, pts_times, interval_sec, cat, res["subcategory"],
+                                conf, "onnx_clip", f"ONNX CLIP match ({conf:.2f})",
+                            )
+                        )
+                else:
+                    if cat in CATEGORY_MAP and conf >= prefilter_thresh:
+                        suspicious_indices.append(idx)
+
+            if ai_engine == "onnx" or is_job_canceled(job_id):
+                return merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
+            if not onnx_failed:
+                candidate_indices = suspicious_indices
+
+        if not needs_vlm or not candidate_indices:
+            return merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
+
+        batch_cap = grid_size * grid_size
+        batches = [candidate_indices[i : i + batch_cap] for i in range(0, len(candidate_indices), batch_cap)]
+        total_batches = max(1, len(batches))
+        start_pct = 55 if ai_engine == "hybrid" else 30
+
         try:
             with httpx.Client(timeout=90.0) as client:
-                endpoint = f"{ollama_url.rstrip('/')}/api/generate"
-                for idx, frame in enumerate(frames):
+                for b_idx, batch_idxs in enumerate(batches):
                     if is_job_canceled(job_id):
                         break
-                    set_job_progress(job_id, 30 + int(((idx + 1) / total_frames) * 65))
-                    img_b64 = base64.b64encode(frame.read_bytes()).decode("ascii")
-                    try:
-                        # Step 1: Fast 12-category check
-                        r1 = client.post(
-                            endpoint,
-                            json={
-                                "model": model,
-                                "prompt": main_prompt,
-                                "images": [img_b64],
-                                "stream": False,
-                                "format": "json",
-                                "keep_alive": "2m",
-                            },
+                    set_job_progress(job_id, start_pct + int(((b_idx + 1) / total_batches) * (95 - start_pct)))
+                    batch_paths = [frames[i] for i in batch_idxs]
+                    grid_b64 = _build_grid_image_b64(batch_paths, grid_size)
+
+                    hits: list[tuple[int, str, float, str]] = []
+                    if len(batch_idxs) == 1:
+                        d1 = _call_vlm_json(
+                            client, vlm_provider, ollama_url, ollama_model,
+                            external_url, external_key, external_model,
+                            _build_main_prompt(), grid_b64, max_tokens=90,
                         )
-                        if r1.status_code != 200:
-                            continue
-                        d1 = json.loads(r1.json().get("response", "{}"))
-                        cat = d1.get("category", "none")
-                        conf = float(d1.get("confidence", 0.0))
-                        if cat not in CATEGORY_MAP or conf < min_confidence:
-                            continue
+                        cat = str(d1.get("category", "none"))
+                        conf = float(d1.get("confidence", 0.0) or 0.0)
+                        if cat in CATEGORY_MAP and conf >= min_confidence:
+                            hits.append((batch_idxs[0], cat, conf, str(d1.get("note", ""))))
+                    else:
+                        d1 = _call_vlm_json(
+                            client, vlm_provider, ollama_url, ollama_model,
+                            external_url, external_key, external_model,
+                            _build_grid_prompt(len(batch_idxs)), grid_b64, max_tokens=160,
+                        )
+                        for h in d1.get("hits", []) or []:
+                            try:
+                                cell = int(h.get("cell", 0)) - 1
+                                cat = str(h.get("category", "none"))
+                                conf = float(h.get("confidence", 0.0) or 0.0)
+                                if 0 <= cell < len(batch_idxs) and cat in CATEGORY_MAP and conf >= min_confidence:
+                                    hits.append((batch_idxs[cell], cat, conf, str(h.get("note", ""))))
+                            except Exception:
+                                continue
 
-                        # Step 2: Targeted sub-category refinement on hit
+                    for frame_idx, cat, conf, note in hits:
+                        if is_job_canceled(job_id):
+                            break
                         subcat = ""
-                        note = str(d1.get("note", ""))[:120]
                         valid_subs = {s["id"] for s in CATEGORY_MAP[cat]["subcategories"]}
-                        try:
-                            r2 = client.post(
-                                endpoint,
-                                json={
-                                    "model": model,
-                                    "prompt": _build_sub_prompt(cat),
-                                    "images": [img_b64],
-                                    "stream": False,
-                                    "format": "json",
-                                    "keep_alive": "2m",
-                                },
-                            )
-                            if r2.status_code == 200:
-                                d2 = json.loads(r2.json().get("response", "{}"))
-                                candidate_sub = d2.get("subcategory", "")
-                                if candidate_sub in valid_subs:
-                                    subcat = candidate_sub
-                                if d2.get("note"):
-                                    note = str(d2.get("note", ""))[:120]
-                        except Exception:
-                            pass
-
-                        # Exact video timestamp from showinfo pts_time (fallback to idx * interval_sec)
-                        pts_sec = pts_times[idx] if idx < len(pts_times) else idx * interval_sec
-                        start_ms = int(pts_sec * 1000)
-                        if idx + 1 < len(pts_times):
-                            next_ms = int(pts_times[idx + 1] * 1000)
-                            end_ms = min(next_ms, start_ms + max(interval_sec * 1000, 2000))
-                        else:
-                            end_ms = start_ms + interval_sec * 1000
-                        if end_ms <= start_ms:
-                            end_ms = start_ms + interval_sec * 1000
-
-                        segments.append({
-                            "id": f"ai_vlm_{uuid.uuid4().hex[:8]}",
-                            "start_ms": start_ms,
-                            "end_ms": end_ms,
-                            "category": cat,
-                            "subcategory": subcat,
-                            "severity": "high" if conf >= 0.85 else "medium",
-                            "confidence": round(conf, 3),
-                            "source": "local_ai",
-                            "note": note,
-                        })
-                    except Exception:
-                        continue
+                        single_b64 = base64.b64encode(frames[frame_idx].read_bytes()).decode("ascii")
+                        d2 = _call_vlm_json(
+                            client, vlm_provider, ollama_url, ollama_model,
+                            external_url, external_key, external_model,
+                            _build_sub_prompt(cat), single_b64, max_tokens=90,
+                        )
+                        cand = str(d2.get("subcategory", ""))
+                        if cand in valid_subs:
+                            subcat = cand
+                        if d2.get("note"):
+                            note = str(d2.get("note", ""))
+                        src = "hybrid_ai" if ai_engine == "hybrid" else ("external_ai" if vlm_provider == "external" else "local_ai")
+                        segments.append(_make_segment(frame_idx, pts_times, interval_sec, cat, subcat, conf, src, note))
         finally:
-            unload_ollama_model(ollama_url, model)
+            if vlm_provider == "ollama" and ollama_url:
+                unload_ollama_model(ollama_url, ollama_model)
 
     return merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
 
@@ -423,26 +615,55 @@ def analyze_video(
     ollama_model: str = "",
     sample_interval_sec: int = 0,
     job_id: str = "",
+    ai_engine: str = "",
+    grid_size: int = 0,
+    scene_threshold: float = -1.0,
+    confidence_threshold: float = 0.0,
+    flash_threshold: float = 0.0,
+    external_api_url: str = "",
+    external_api_key: str = "",
+    external_api_model: str = "",
 ) -> dict[str, Any]:
-    flash_thresh = float(os.getenv("FLASH_DELTA_THRESHOLD", "45"))
+    flash_thresh = flash_threshold if flash_threshold > 0 else float(os.getenv("FLASH_DELTA_THRESHOLD", "45"))
     effective_url = (ollama_url or os.getenv("OLLAMA_URL", "")).strip()
     effective_model = (ollama_model or os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b")).strip()
-    min_conf = float(os.getenv("CONFIDENCE_THRESHOLD", "0.65"))
+    ext_url = (external_api_url or os.getenv("EXTERNAL_API_URL", "")).strip()
+    ext_key = (external_api_key or os.getenv("EXTERNAL_API_KEY", "")).strip()
+    ext_model = (external_api_model or os.getenv("EXTERNAL_API_MODEL", "gpt-4o-mini")).strip()
+
+    min_conf = confidence_threshold if confidence_threshold > 0 else float(os.getenv("CONFIDENCE_THRESHOLD", "0.65"))
     env_interval = int(os.getenv("SAMPLE_INTERVAL_SEC", "2"))
-    interval_sec = max(1, min(10, sample_interval_sec if sample_interval_sec > 0 else env_interval))
+    interval_sec = max(1, min(15, sample_interval_sec if sample_interval_sec > 0 else env_interval))
+    eff_grid = grid_size if grid_size in (1, 2, 3) else int(os.getenv("AI_GRID_SIZE", "3"))
+    eff_scene = scene_threshold if scene_threshold >= 0 else float(os.getenv("SCENE_THRESHOLD", "0.22"))
+
+    engine = (ai_engine or os.getenv("AI_ENGINE", "")).strip().lower()
+    if not engine:
+        if ext_url:
+            engine = "external"
+        elif effective_url:
+            engine = "ollama"
+        else:
+            engine = "none"
 
     try:
         set_job_progress(job_id, 25)
         segments: list[dict[str, Any]] = []
         segments.extend(detect_flashing_lights(video_path, flash_thresh))
         segments.extend(scan_sidecar_subtitles(video_path, wordlist))
-        if effective_url:
+        if engine in ("onnx", "hybrid", "ollama", "external"):
             segments.extend(
-                classify_chunks_ollama(
-                    video_path,
-                    effective_url,
-                    effective_model,
+                classify_visual_frames(
+                    video_path=video_path,
+                    ai_engine=engine,
+                    ollama_url=effective_url,
+                    ollama_model=effective_model,
+                    external_url=ext_url,
+                    external_key=ext_key,
+                    external_model=ext_model,
                     interval_sec=interval_sec,
+                    grid_size=eff_grid,
+                    scene_threshold=eff_scene,
                     min_confidence=min_confidence_clamp(min_conf),
                     job_id=job_id,
                 )
@@ -451,7 +672,7 @@ def analyze_video(
         set_job_progress(job_id, 98)
         segments = merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        status = "local_ai_analyzed" if (segments or effective_url) else "generated_skeleton"
+        status = "local_ai_analyzed" if (segments or engine != "none") else "generated_skeleton"
 
         return {
             "schema_version": "2.0",

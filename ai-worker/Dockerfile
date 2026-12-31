@@ -11,8 +11,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
 
+RUN mkdir -p /app/models
+
 ENV OLLAMA_URL="" \
-    OLLAMA_MODEL="moondream" \
+    OLLAMA_MODEL="qwen2.5vl:3b" \
+    CD_MODELS_DIR="/app/models" \
     FLASH_DELTA_THRESHOLD="45" \
     CONFIDENCE_THRESHOLD="0.65"
 

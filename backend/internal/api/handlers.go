@@ -173,6 +173,17 @@ func (s *Server) Router() http.Handler {
 }
 
 func (s *Server) effectiveAIMode() string {
+	var engine string
+	_ = s.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ai_engine'`).Scan(&engine)
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "none":
+		return "none"
+	case "onnx", "hybrid", "ollama", "external":
+		if s.cfg.AIMode == "high" {
+			return "high"
+		}
+		return "low"
+	}
 	mode := s.cfg.AIMode
 	if mode == "high" || mode == "low" || mode == "none" {
 		return mode
@@ -716,7 +727,11 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var k, v string
 		if err := rows.Scan(&k, &v); err == nil {
-			settings[k] = v
+			if k == "external_api_key" && v != "" {
+				settings[k] = "***"
+			} else {
+				settings[k] = v
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": settings})
@@ -729,6 +744,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for k, v := range req {
+		if k == "external_api_key" && strings.TrimSpace(v) == "***" {
+			continue
+		}
 		if k == "torrent_seeding_policy" && v != "off" && v != "until_complete" && v != "always" {
 			writeErr(w, http.StatusBadRequest, "invalid torrent_seeding_policy; use off, until_complete, or always")
 			return

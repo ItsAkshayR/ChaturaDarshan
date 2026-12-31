@@ -8,6 +8,7 @@ from .analyzer import (
     get_job_progress,
     get_model_status,
     list_ollama_models,
+    onnx_model_status,
     recheck_segment,
 )
 
@@ -25,6 +26,14 @@ class AnalyzeRequest(BaseModel):
     ollama_url: str = ""
     ollama_model: str = ""
     sample_interval_sec: int = 0
+    ai_engine: str = ""
+    grid_size: int = 0
+    scene_threshold: float = -1.0
+    confidence_threshold: float = 0.0
+    flash_threshold: float = 0.0
+    external_api_url: str = ""
+    external_api_key: str = ""
+    external_api_model: str = ""
 
 
 class RecheckRequest(BaseModel):
@@ -51,6 +60,7 @@ def health(
         "ollama_model": effective_model,
         "model_status": get_model_status(effective_url, effective_model),
         "available_models": list_ollama_models(effective_url),
+        "onnx_status": onnx_model_status(),
     }
 
 
@@ -79,6 +89,14 @@ def analyze(req: AnalyzeRequest):
         ollama_model=req.ollama_model,
         sample_interval_sec=req.sample_interval_sec,
         job_id=req.job_id,
+        ai_engine=req.ai_engine,
+        grid_size=req.grid_size,
+        scene_threshold=req.scene_threshold,
+        confidence_threshold=req.confidence_threshold,
+        flash_threshold=req.flash_threshold,
+        external_api_url=req.external_api_url,
+        external_api_key=req.external_api_key,
+        external_api_model=req.external_api_model,
     )
 
 

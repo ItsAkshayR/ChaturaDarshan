@@ -38,6 +38,15 @@ export function SettingsPage() {
   const [ollamaURL, setOllamaURL] = useState('');
   const [ollamaModel, setOllamaModel] = useState('');
   const [sampleInterval, setSampleInterval] = useState('2');
+  const [aiEngine, setAiEngine] = useState<'onnx' | 'hybrid' | 'ollama' | 'external' | 'none'>('ollama');
+  const [gridSize, setGridSize] = useState<'1' | '2' | '3'>('3');
+  const [sceneThreshold, setSceneThreshold] = useState('0.22');
+  const [confidenceThreshold, setConfidenceThreshold] = useState('0.65');
+  const [flashThreshold, setFlashThreshold] = useState('45');
+  const [externalApiUrl, setExternalApiUrl] = useState('');
+  const [externalApiKey, setExternalApiKey] = useState('');
+  const [externalApiModel, setExternalApiModel] = useState('gpt-4o-mini');
+  const [showAdvancedAI, setShowAdvancedAI] = useState(false);
   const [rules, setRules] = useState<Record<string, FilterAction>>({});
   const [libraries, setLibraries] = useState<Library[]>([]);
   const [users, setUsers] = useState<AuthUser[]>([]);
@@ -81,6 +90,20 @@ export function SettingsPage() {
       setOllamaURL(s.settings.ollama_url || '');
       setOllamaModel(s.settings.ollama_model || '');
       setSampleInterval(s.settings.ai_sample_interval_sec || '2');
+      const rawEngine = (s.settings.ai_engine || '').toLowerCase();
+      if (rawEngine === 'onnx' || rawEngine === 'hybrid' || rawEngine === 'ollama' || rawEngine === 'external' || rawEngine === 'none') {
+        setAiEngine(rawEngine);
+      } else {
+        setAiEngine(fp.ai_mode === 'none' ? 'none' : 'ollama');
+      }
+      const gs = s.settings.ai_grid_size;
+      setGridSize(gs === '1' || gs === '2' || gs === '3' ? gs : '3');
+      setSceneThreshold(s.settings.ai_scene_threshold || '0.22');
+      setConfidenceThreshold(s.settings.ai_confidence_threshold || '0.65');
+      setFlashThreshold(s.settings.ai_flash_threshold || '45');
+      setExternalApiUrl(s.settings.external_api_url || '');
+      setExternalApiKey(s.settings.external_api_key || '');
+      setExternalApiModel(s.settings.external_api_model || 'gpt-4o-mini');
       setLibraries(libs.libraries);
       setRules(fp.rules || {});
       setWordlists(wl.terms || []);
@@ -147,9 +170,17 @@ export function SettingsPage() {
         ollama_url: ollamaURL,
         ollama_model: ollamaModel,
         ai_sample_interval_sec: sampleInterval,
+        ai_engine: aiEngine,
+        ai_grid_size: gridSize,
+        ai_scene_threshold: sceneThreshold,
+        ai_confidence_threshold: confidenceThreshold,
+        ai_flash_threshold: flashThreshold,
+        external_api_url: externalApiUrl,
+        external_api_key: externalApiKey,
+        external_api_model: externalApiModel,
       });
       await loadAll();
-      flash('AI model, Ollama endpoint & TMDB settings saved.');
+      flash('AI engine, model & integration settings saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save integrations');
     }
@@ -392,75 +423,220 @@ export function SettingsPage() {
           <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60 space-y-4">
             <h2 className="flex items-center gap-2 text-sm font-semibold">
               <Sparkles className="h-4 w-4 text-indigo-400" />
-              Local AI Model, Ollama Endpoint &amp; TMDB
+              AI Scene Detection Engine, Grid Batching &amp; Integrations
             </h2>
             <p className="text-xs text-zinc-500">
-              Switch vision models anytime without restarting Docker—type any Ollama model tag (e.g. <code>qwen2.5vl:7b</code>, <code>gemma3:4b</code>) or pick one installed on your Ollama server.
+              Choose the engine that fits your hardware: fast CPU ONNX (no GPU needed), Hybrid (ONNX pre-filter + grid-batched VLM), Local Ollama VLM, or an External Vision API.
             </p>
-            <form onSubmit={onSaveIntegrations} className="space-y-3">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <input
-                  type="text"
-                  value={ollamaURL}
-                  onChange={(e) => setOllamaURL(e.target.value)}
-                  placeholder="Ollama Endpoint URL (e.g. http://host.docker.internal:11434)"
-                  className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                />
-                <input
-                  type="text"
-                  value={ollamaModel}
-                  onChange={(e) => setOllamaModel(e.target.value)}
-                  placeholder="Ollama Model (e.g. qwen2.5vl:7b or qwen2.5vl:3b)"
-                  className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                />
+            <form onSubmit={onSaveIntegrations} className="space-y-4">
+              {/* AI Engine Mode */}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-5">
+                {[
+                  { id: 'onnx', label: 'Fast CPU (ONNX)', desc: '~1m/movie on any CPU' },
+                  { id: 'hybrid', label: 'Hybrid (ONNX + VLM)', desc: 'Fast + high accuracy' },
+                  { id: 'ollama', label: 'Local VLM (Ollama)', desc: 'Full local VLM scan' },
+                  { id: 'external', label: 'External Vision API', desc: 'OpenAI / Gemini / etc.' },
+                  { id: 'none', label: 'No AI', desc: 'Subtitles & flash only' },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setAiEngine(opt.id as typeof aiEngine)}
+                    className={`rounded-xl border p-2.5 text-left transition ${
+                      aiEngine === opt.id
+                        ? 'border-indigo-500 bg-indigo-600/15'
+                        : 'border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">{opt.label}</div>
+                    <div className="mt-0.5 text-[11px] text-zinc-500">{opt.desc}</div>
+                  </button>
+                ))}
               </div>
-              {aiModelStatus && aiModelStatus.available_models.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                  <span className="text-zinc-500">Installed on Ollama:</span>
-                  {aiModelStatus.available_models.map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setOllamaModel(m)}
-                      className={`rounded-full border px-2.5 py-0.5 transition ${
-                        ollamaModel === m
-                          ? 'border-indigo-500 bg-indigo-600 text-white'
-                          : 'border-zinc-300 bg-zinc-100 hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-950 dark:hover:bg-zinc-800'
-                      }`}
+
+              {/* Grid Batching (used by Hybrid, Ollama, and External API) */}
+              {(aiEngine === 'hybrid' || aiEngine === 'ollama' || aiEngine === 'external') && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-500">
+                      VLM Grid Batching {aiEngine === 'hybrid' ? '(Hybrid VLM Pass)' : ''}
+                    </label>
+                    <select
+                      value={gridSize}
+                      onChange={(e) => setGridSize(e.target.value as '1' | '2' | '3')}
+                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
                     >
-                      {m}
-                    </button>
-                  ))}
+                      <option value="3">3×3 Grid (9 frames/call — Fastest &amp; Cheapest)</option>
+                      <option value="2">2×2 Grid (4 frames/call — Balanced Detail)</option>
+                      <option value="1">Off / Gridless (1 frame/call — Max Detail)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-500">Sampling Interval</label>
+                    <select
+                      value={sampleInterval}
+                      onChange={(e) => setSampleInterval(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                    >
+                      <option value="1">1s — Ultra-High Accuracy</option>
+                      <option value="2">2s — High Accuracy (Default)</option>
+                      <option value="3">3s — Balanced</option>
+                      <option value="5">5s — Fast / Low-Power CPU</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-zinc-500">TMDB v3 API Key (optional)</label>
+                    <input
+                      type="password"
+                      value={tmdbKey}
+                      onChange={(e) => setTmdbKey(e.target.value)}
+                      placeholder="TMDB v3 API Key"
+                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                  </div>
                 </div>
               )}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-                <select
-                  value={sampleInterval}
-                  onChange={(e) => setSampleInterval(e.target.value)}
-                  title="AI Sampling Interval (with duplicate-frame skipping)"
-                  className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+
+              {/* Local Ollama Settings */}
+              {(aiEngine === 'ollama' || aiEngine === 'hybrid') && (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      value={ollamaURL}
+                      onChange={(e) => setOllamaURL(e.target.value)}
+                      placeholder="Ollama Endpoint URL (e.g. http://host.docker.internal:11434)"
+                      className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                    <input
+                      type="text"
+                      value={ollamaModel}
+                      onChange={(e) => setOllamaModel(e.target.value)}
+                      placeholder="Ollama Model (e.g. qwen2.5vl:7b or qwen2.5vl:3b)"
+                      className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                  </div>
+                  {aiModelStatus && aiModelStatus.available_models.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="text-zinc-500">Installed on Ollama:</span>
+                      {aiModelStatus.available_models.map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setOllamaModel(m)}
+                          className={`rounded-full border px-2.5 py-0.5 transition ${
+                            ollamaModel === m
+                              ? 'border-indigo-500 bg-indigo-600 text-white'
+                              : 'border-zinc-300 bg-zinc-100 hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-950 dark:hover:bg-zinc-800'
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* External OpenAI-Compatible Vision API Settings */}
+              {(aiEngine === 'external' || aiEngine === 'hybrid') && (
+                <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium">
+                      External Vision API {aiEngine === 'hybrid' ? '(Optional: used instead of Ollama for Hybrid)' : '(OpenAI-compatible)'}
+                    </span>
+                    <span className="text-[11px] text-amber-500">Sends sampled frames to external endpoint</span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <input
+                      type="text"
+                      value={externalApiUrl}
+                      onChange={(e) => setExternalApiUrl(e.target.value)}
+                      placeholder="Base URL (e.g. https://api.openai.com/v1)"
+                      className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+                    />
+                    <input
+                      type="password"
+                      value={externalApiKey}
+                      onChange={(e) => setExternalApiKey(e.target.value)}
+                      placeholder="API Key (stored masked)"
+                      className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+                    />
+                    <input
+                      type="text"
+                      value={externalApiModel}
+                      onChange={(e) => setExternalApiModel(e.target.value)}
+                      placeholder="Model (e.g. gpt-4o-mini, gemini-2.5-flash)"
+                      className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Collapsible Advanced AI Tuning */}
+              <div className="rounded-lg border border-zinc-200 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedAI((v) => !v)}
+                  className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
                 >
-                  <option value="1">1s — Ultra-High Accuracy</option>
-                  <option value="2">2s — High Accuracy (Default)</option>
-                  <option value="3">3s — Balanced</option>
-                  <option value="5">5s — Fast / Low-Power CPU</option>
-                </select>
-                <input
-                  type="text"
-                  value={aiWorkerURL}
-                  onChange={(e) => setAiWorkerURL(e.target.value)}
-                  placeholder="AI Worker URL (e.g. http://ai-worker:8000)"
-                  className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                />
-                <input
-                  type="password"
-                  value={tmdbKey}
-                  onChange={(e) => setTmdbKey(e.target.value)}
-                  placeholder="TMDB v3 API Key (optional)"
-                  className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                />
+                  <span>Advanced AI Tuning (Confidence, Scene-Change, Flash &amp; Worker URL)</span>
+                  <span>{showAdvancedAI ? 'Hide' : 'Show'}</span>
+                </button>
+                {showAdvancedAI && (
+                  <div className="grid grid-cols-1 gap-3 border-t border-zinc-200 p-3 dark:border-zinc-800 sm:grid-cols-4">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-500">Confidence Threshold (0.3–0.95)</label>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0.3"
+                        max="0.95"
+                        value={confidenceThreshold}
+                        onChange={(e) => setConfidenceThreshold(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-1.5 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-500">Scene-Change Threshold (0 = off)</label>
+                      <input
+                        type="number"
+                        step="0.02"
+                        min="0"
+                        max="0.8"
+                        value={sceneThreshold}
+                        onChange={(e) => setSceneThreshold(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-1.5 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-500">Flash Delta Threshold</label>
+                      <input
+                        type="number"
+                        min="15"
+                        max="90"
+                        value={flashThreshold}
+                        onChange={(e) => setFlashThreshold(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-1.5 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-zinc-500">AI Worker URL</label>
+                      <input
+                        type="text"
+                        value={aiWorkerURL}
+                        onChange={(e) => setAiWorkerURL(e.target.value)}
+                        placeholder="http://ai-worker:8000"
+                        className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-1.5 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end">
                 <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500">
-                  Save Integrations
+                  Save AI &amp; Integration Settings
                 </button>
               </div>
             </form>

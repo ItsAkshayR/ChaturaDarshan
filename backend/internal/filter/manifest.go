@@ -499,28 +499,49 @@ func (r *JobRunner) processJob(jobID string) {
 	r.completeJob(jobID, fileID, filterPath)
 }
 
+func (r *JobRunner) aiSetting(key string) string {
+	var v string
+	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = ?`, key).Scan(&v)
+	return strings.TrimSpace(v)
+}
+
 func (r *JobRunner) ollamaOverrides() (string, string, int) {
-	var u, m, iv string
-	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ollama_url'`).Scan(&u)
-	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ollama_model'`).Scan(&m)
-	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ai_sample_interval_sec'`).Scan(&iv)
-	interval, _ := strconv.Atoi(strings.TrimSpace(iv))
-	return strings.TrimSpace(u), strings.TrimSpace(m), interval
+	u := r.aiSetting("ollama_url")
+	m := r.aiSetting("ollama_model")
+	iv := r.aiSetting("ai_sample_interval_sec")
+	interval, _ := strconv.Atoi(iv)
+	return u, m, interval
 }
 
 func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath, outputPath, title, fileHash string, runtimeMS int64, terms []string) (*Manifest, error) {
 	ollamaURL, ollamaModel, sampleInterval := r.ollamaOverrides()
+	gridSize, _ := strconv.Atoi(r.aiSetting("ai_grid_size"))
+	sceneThresh, errScene := strconv.ParseFloat(r.aiSetting("ai_scene_threshold"), 64)
+	if errScene != nil {
+		sceneThresh = -1
+	}
+	confThresh, _ := strconv.ParseFloat(r.aiSetting("ai_confidence_threshold"), 64)
+	flashThresh, _ := strconv.ParseFloat(r.aiSetting("ai_flash_threshold"), 64)
+
 	payload := map[string]any{
-		"job_id":              jobID,
-		"video_path":          filePath,
-		"output_path":         outputPath,
-		"title":               title,
-		"file_hash":           fileHash,
-		"runtime_ms":          runtimeMS,
-		"wordlist":            terms,
-		"ollama_url":          ollamaURL,
-		"ollama_model":        ollamaModel,
-		"sample_interval_sec": sampleInterval,
+		"job_id":               jobID,
+		"video_path":           filePath,
+		"output_path":          outputPath,
+		"title":                title,
+		"file_hash":            fileHash,
+		"runtime_ms":           runtimeMS,
+		"wordlist":             terms,
+		"ollama_url":           ollamaURL,
+		"ollama_model":         ollamaModel,
+		"sample_interval_sec":  sampleInterval,
+		"ai_engine":            r.aiSetting("ai_engine"),
+		"grid_size":            gridSize,
+		"scene_threshold":      sceneThresh,
+		"confidence_threshold": confThresh,
+		"flash_threshold":      flashThresh,
+		"external_api_url":     r.aiSetting("external_api_url"),
+		"external_api_key":     r.aiSetting("external_api_key"),
+		"external_api_model":   r.aiSetting("external_api_model"),
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

@@ -1,62 +1,64 @@
-<p align="center">
-  <img src="frontend/public/logo.jpg" alt="ChaturaDarshan Logo" width="120" />
-</p>
-
 # ChaturaDarshan
 
-**ChaturaDarshan** is a lightweight, self-hosted media server and filtered web video player built around a surgical **12-Category Scene Filtering Engine** and **Local AI analyzer**.
+<p align="center">
+  <img src="frontend/public/logo.jpg" alt="ChaturaDarshan Logo" width="96" />
+</p>
 
-> *Play what you want, and seamlessly blur, mute, blackout, or skip only what you don't—without breaking the story.*
-
----
-
-## Supported Scene Filter Categories & Sub-Categories (What We Can Block)
-
-During first-login onboarding (and anytime in **Settings**), users pick an action (**Allow**, **Mute Audio**, **Blur Video**, **Blur + Mute**, **Blackout Video**, **Blackout + Mute**, or **Skip Scene**) per main category, and can expand **sub-categories** to block only specific moments without cutting plot-critical scenes:
-
-| Main Category | Plain-English Sub-Categories | Auto-Detected in AI Modes | Auto-Detected in No-AI Mode |
-| :--- | :--- | :---: | :---: |
-| **Romance & Intimacy** | Hugging & Holding Hands • Cheek or Forehead Kiss • Brief / Closed-Mouth Kiss • Passionate / Open-Mouth Kiss • Making Out (Clothed) • Implied Intimacy (Fade-to-Black) • Explicit Sexual Content • Sexual Assault or Harassment | Yes | Disabled *(manual editor)* |
-| **Nudity & Modesty** | Shirtless Man (Bare Chest) • Man in Swimwear or Underwear • Explicit Male Nudity • Revealing Women's Attire • Partial Female Nudity • Explicit Female Nudity • Non-Sexual Nudity • Suggestive or Provocative Dancing | Yes | Disabled *(manual editor)* |
-| **Violence & Fighting** | Slapping, Pushing & Shoving • Action & Martial Arts Fights • Brutal Beatings & Realistic Fights • Guns Drawn or Threatened • Gunfire & Shootouts • Knives, Swords & Stabbing • Explosions & War Combat • Torture & Cruelty • Domestic or Partner Abuse | Yes | Disabled *(manual editor)* |
-| **Blood, Gore & Medical** | Minor Blood & Cuts • Heavy Bleeding & Wounds • Graphic Gore & Dismemberment • Surgery, Needles & Injections • Vomiting & Bodily Fluids • Dead Bodies & Autopsies | Yes | Disabled *(manual editor)* |
-| **Horror & Suspense** | Creepy or Tense Atmosphere • Sudden Jumpscares • Ghosts, Monsters & Demons • Disturbing or Distorted Faces • Stalking & Home Invasions • Drowning, Suffocation & Trapped Spaces | Yes | Disabled *(manual editor)* |
-| **Self-Harm & Emotional Trauma** | Self-Harm (Cutting or Burning) • Suicidal Talk or Thoughts • Suicide Attempts Shown • Children in Danger or Harmed • Pregnancy or Infant Loss | Yes | Suicidal Talk *(subtitles)* |
-| **Animal Harm** | Animal Injured or in Distress • Animal Death • Hunting, Butchering & Slaughter • Animal Fighting | Yes | Disabled *(manual editor)* |
-| **Language, Abuse & Religious Respect** | Mild Swear Words • Strong Profanity • Sexually Explicit Talk & Jokes • Hate Speech & Slurs • Blasphemy & Profane Oaths • Mocking Religion, Deities or Beliefs • Violence or Disrespect in Sacred Places • Intense Yelling & Verbal Abuse | Yes | **Yes** *(subtitle cue scan)* |
-| **Substances & Addictions** | Smoking, Cigarettes & Vaping • Alcohol & Drinking • Drunkenness & Passing Out • Marijuana / Cannabis • Illegal Drugs & Pills • Drug Needles & Overdose • Gambling & Betting | Yes | Disabled *(manual editor)* |
-| **Flashing Lights & Sensory Triggers** | Rapid Strobe & Flashing Lights • Flashing Sirens & Color Flickers • Shaky Camera & Spinning Motion • Sudden Loud Noises & Screams • High-Pitched Ringing (Tinnitus) | Yes | Disabled *(manual editor)* |
-| **Phobias** | Snakes & Reptiles • Spiders, Insects & Swarms • Heights & Falling • Deep Water & Sharks • Creepy Clowns & Dolls • Clusters of Holes (Trypophobia) • Fire & Burning Scenes | Yes | Disabled *(manual editor)* |
-| **Sensitive Social, Crime & Spiritual Themes** | Car Crashes & Disasters • Kidnapping & Captivity • Severe Bullying & Humiliation • Cheating & Infidelity • Witchcraft, Occult & Dark Rituals • Visual Depiction of Sacred Figures | Yes | Disabled *(manual editor)* |
-
-> **Per-Video Scene Breakdown Dashboard:** Every video in the player includes a **Scene Breakdown** dashboard listing all detected/marked scenes grouped by category & sub-category, your profile's active action, and one-click **Jump** buttons.
+**ChaturaDarshan** is a lightweight, self-hosted media server and custom web video player with a **real-time Scene Filtering Engine**. Filter movies and TV shows automatically based on personal, medical, or religious preferences—without bloat.
 
 ---
 
 ## Key Features
 
-- **Subtitle-Independent Chunked 2-Step AI Analysis:** Divides videos into fast low-resolution (`384px`) 1–2s chunks, checks all 12 main categories upfront (so changing filters later needs zero rework), and refines any hit into its exact sub-category.
-- **External / Host Ollama Architecture (Zero Docker Bloat):** Ollama runs natively on your host (Apple Silicon Metal/MLX, NVIDIA CUDA, AMD ROCm) or on a separate LAN GPU server—keeping Docker small and fast to update.
-- **Switch AI Models Right from the UI:** In **Settings → Local AI Model, Ollama Endpoint & TMDB**, admins can type any Ollama model tag or pick one already installed on their Ollama server—no Docker restart required.
-- **Zero AI Overhead When Idle:** The AI worker has no background polling loop and unloads the model (`keep_alive: 0`) immediately after finishing a video.
-- **Universal Playback & Torrent Engine:** 3-tier FFmpeg pipeline (Direct Play / Remux / HLS Transcode), embedded `anacrolix/torrent` with live SSE **Downloads Dashboard**, configurable seeding policies, and strict **download-before-filter gating**.
-- **Auth & TV-Friendly Design:** Username/Password login (Argon2id) + **device-bound 4–6 digit PIN quick relogin**, **Dark / Light Themes**, TMDB artwork caching, and a thin **Fire TV / Android TV WebView APK wrapper** (`tv-app/`).
+- **Real-Time Scene Filtering:** Automatically **Skip**, **Blackout**, **Blur**, **Mute**, or combine **Blackout/Blur + Mute** at millisecond accuracy during playback.
+- **Portable `.filter.json` Sidecars:** Each video stores a `.filter.json` manifest right next to the file (`1:1`), plus a built-in **Timestamp Editor** and **Admin PIN-gated Preview & AI False-Positive Re-Check**.
+- **Flexible AI Detection Engines:** Run fast **CPU-only ONNX** (~1 min/movie), **Hybrid (ONNX + Grid-Batched VLM)**, **Local Ollama VLM**, **External Vision API** (OpenAI / Gemini / OpenRouter / vLLM), or **No AI (Transcript-only)**.
+- **Universal Streaming:** On-the-fly **FFmpeg** HLS transcoding & Direct Play for MKV, MP4, AVI, HEVC, and AV1, with SRT/VTT subtitles, full-movie duration seekbar, and live **"Ends at"** clock.
+- **Built-In Torrent & Magnet Downloader:** Sequential download dashboard with configurable seeding policies (`Off`, `Seed Until Complete`, `Keep Seeding`). AI filtering only runs after 100% completion.
+- **Multi-User & Family Safe:** Admin & User accounts, Quick Relogin PINs, Dark/Light themes, and D-pad/TV-friendly navigation.
 
 ---
 
-## Installation Tiers, Trade-offs & Minimum Hardware
+## AI Engine Modes & Hardware Requirements
 
-| Mode | Default Model & Sampling | Minimum Hardware | Advantages | Trade-offs |
+You can switch AI engines, **Grid Batching** (`3×3`, `2×2`, or `1×1` gridless), and thresholds anytime in **Settings**:
+
+| Engine Mode | How It Works | Min Hardware | Typical Speed (2h Movie) | Best For |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. High-End AI** (`CD_AI_MODE=high`) | `qwen2.5vl:7b` (2s low-res chunks + 2-step sub-category check) | **16 GB+ RAM**, **8 GB+ GPU VRAM** *(or Apple Silicon M1/M2/M3/M4 16 GB+)*, **~10 GB disk** | Highest accuracy across all 12 categories & 75+ sub-categories. Works without subtitles. | Large model download (~5–6 GB) and higher RAM/GPU usage during analysis. |
-| **2. Low-End Accurate AI** (`CD_AI_MODE=low`) | `qwen2.5vl:3b` (3s low-res chunks + 2-step sub-category check) | **8 GB RAM**, 4–6 GB VRAM optional (CPU or Apple Silicon MLX), **~4 GB disk** | Detects all 12 categories automatically on modest hardware. | Slightly lower accuracy on subtle sub-categories; slower on CPU-only hosts. |
-| **3. No AI — Transcript Only** (`CD_AI_MODE=none`) | None (`chaturadarshan` only) | **1 GB RAM**, 1–2 CPU cores, **< 300 MB disk** | Instant install, tiny footprint, zero AI overhead. | **Only** subtitle/text-based categories are auto-enabled; visual categories are disabled in UI. |
+| **Fast CPU (`onnx`)** | Quantized CLIP ViT-B/32 via `onnxruntime` on CPU (auto-cached on first run) + subtitle & flash scan | **2 GB RAM**, any 2+ core CPU *(No GPU / No Ollama)* | **~30–60 sec** | Low-power NAS, Raspberry Pi, CPU-only servers |
+| **Hybrid (`hybrid`)** | Fast CPU ONNX pre-filter eliminates ~90% safe frames, then **Grid-Batched VLM** (`2×2` or `3×3`) verifies suspicious scenes | **8 GB RAM** + Ollama (e.g. `qwen2.5vl:3b`) or External API | **~2–5 min** | **Best balance** of speed and context accuracy |
+| **Local VLM (`ollama`)** | Full **Grid-Batched** local Vision-Language Model scan (`qwen2.5vl:7b` / `3b`) | **16 GB+ RAM**, 8 GB+ VRAM or Apple Silicon M1–M4 | **~6–12 min** (`3×3` grid) | Maximum local accuracy without external APIs |
+| **External Vision API (`external`)** | OpenAI-compatible `/v1/chat/completions` vision endpoint (OpenAI, Gemini, OpenRouter, vLLM) | **1 GB RAM** + API key | **~1–3 min** (`3×3` grid) | Cheap/tiny servers wanting cloud VLM accuracy |
+| **No AI (`none`)** | Subtitle/wordlist scan + FFmpeg flashing-light detection only | **1 GB RAM**, 1–2 CPU cores | **< 10 sec** | Instant setup; visual categories disabled in UI |
+
+---
+
+## What Scenes Are Detected? (12 Main Categories & Sub-Categories)
+
+Every user can configure actions (**Allow**, **Mute**, **Blur**, **Blackout**, **Blur + Mute**, **Blackout + Mute**, **Skip**) per main category or per sub-category:
+
+| # | Main Category | Sub-Categories Included | `ONNX` Only | `Hybrid` / `VLM` / `External` | `No AI` (Subtitles) |
+| :-: | :--- | :--- | :---: | :---: | :---: |
+| 1 | **Romance & Intimacy** | Hand-holding/Hugging, Closed-Mouth Kiss, Passionate Kiss, Suggestive Flirting, Implied Sex | ✅ *(kiss / implied sex)* | ✅ *(all 5 + context)* | ❌ |
+| 2 | **Nudity & Modesty** | Revealing/Swimwear, Partial Nudity, Full Nudity, Male Nudity, Female Nudity | ✅ *(nudity / swimwear)* | ✅ *(all 5 + gender)* | ❌ |
+| 3 | **Violence & Fights** | Fistfights, Gunfire/Shootouts, Blades/Melee Weapons, Explosions, War/Combat | ✅ | ✅ | ❌ |
+| 4 | **Gore & Graphic Injury** | Visible Blood, Graphic Wounds, Dismemberment, Torture, Dead Bodies | ✅ | ✅ | ❌ |
+| 5 | **Horror & Jumpscares** | Sudden Jumpscare, Monsters/Demons, Creepy/Dark Suspense, Supernatural Rituals | ✅ | ✅ | ❌ |
+| 6 | **Flashing Lights (Medical)** | Rapid Strobe/Flashing, Intense Strobe Sequences *(FFmpeg frame-delta)* | ✅ | ✅ | ✅ |
+| 7 | **Language, Abuse & Religious Respect** | Mild Swearing, Strong Profanity, Slurs/Hate Speech, Blasphemy/Religious Mockery, Crude Sexual Jokes | ⚠️ *(subtitles)* | ✅ *(subtitles + context)* | ✅ *(subtitles & wordlist)* |
+| 8 | **Substance Use** | Smoking/Vaping, Alcohol/Drinking, Cannabis, Hard Drugs/Needles, Overdose | ✅ | ✅ | ❌ |
+| 9 | **Self-Harm & Suicide** | Self-Harm/Cutting, Suicide Attempt, Suicidal Dialogue *(subtitles)* | ✅ *(visual)* | ✅ *(visual + dialogue)* | ⚠️ *(dialogue only)* |
+| 10 | **Medical & Phobias** | Needles/Injections, Surgery/Medical Gore, Spiders/Snakes/Insects, Vomiting | ✅ | ✅ | ❌ |
+| 11 | **Gambling & Financial Vice** | Casino/Betting, High-Stakes Addiction | ✅ | ✅ | ❌ |
+| 12 | **Disturbing & Abuse Themes** | Domestic Violence, Bullying/Harassment, Sexual Assault/Coercion (Non-Graphic), Animal Cruelty | ⚠️ *(physical)* | ✅ *(all 4 + context)* | ❌ |
+
+> **Tip:** In **ONNX-only** mode, visual similarity catches overt scenes very quickly, while **Hybrid** mode uses ONNX to skip calm scenes and lets a VLM verify nuanced sub-categories (like *closed-mouth vs. passionate kiss* or *stage props vs. real violence*).
 
 ---
 
 ## Fast Docker Installation (All Operating Systems)
 
-No manual `git clone` needed — the installer automatically downloads ChaturaDarshan into `./ChaturaDarshan`, verifies Docker & Compose, checks local/remote Ollama and model downloads, writes `.env`, and starts the stack:
+No manual `git clone` needed — the installer automatically downloads ChaturaDarshan into `./ChaturaDarshan`, verifies Docker & Compose, checks Ollama/models, writes `.env`, and starts the stack:
 
 **Linux / macOS:**
 ```bash
@@ -69,15 +71,13 @@ irm https://raw.githubusercontent.com/ItsAkshayR/ChaturaDarshan/dev/scripts/inst
 ```
 
 Open **`http://localhost:8080`** once complete to create your Admin account!
-*(If you prefer to clone manually first, `git clone -b dev https://github.com/ItsAkshayR/ChaturaDarshan.git` and run `./scripts/install.sh` or `.\scripts\install.ps1`.)*
 
 ### Updating Existing Docker Installations
 
-To update an already-installed ChaturaDarshan Docker stack (preserving your `.env`, database, media, and `.filter.json` manifests):
+Preserves your `.env`, SQLite database, media, and `.filter.json` manifests (and automatically keeps your active AI profile enabled):
 
 **Linux / macOS:**
 ```bash
-chmod +x scripts/update.sh
 ./scripts/update.sh
 ```
 
@@ -90,26 +90,24 @@ chmod +x scripts/update.sh
 
 ## Fire TV Stick & Android TV App
 
-A thin full-screen WebView APK wrapper lives in [`tv-app/`](tv-app/README.md). Build it in Android Studio and sideload via `adb` to launch ChaturaDarshan directly from your TV home screen with Leanback focus support and PIN quick relogin.
+ChaturaDarshan includes a responsive TV/D-pad friendly web UI and a minimal Android WebView wrapper under `android-tv/` that loads your server URL (e.g. `http://192.168.1.50:8080`). Open `android-tv/` in Android Studio or run `./gradlew assembleDebug` to sideload the APK onto Fire TV / Android TV.
 
 ---
 
-## Folder Structure & `.filter.json` Parity
+## Environment Variables Reference
 
-Every video inside a managed media folder maps **1:1** to a sidecar manifest in the **exact same folder**:
-
-```text
-data/media/
-├── Movies/
-│   ├── SampleVideo.2026.mkv
-│   └── SampleVideo.2026.filter.json
-└── TV/
-    ├── SampleSeries.S01E01.mkv
-    └── SampleSeries.S01E01.filter.json
-```
-
----
-
-## License
-
-See [LICENSE.md](LICENSE.md).
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `CD_PORT` | `8080` | Host port for the web UI and API |
+| `CD_AI_MODE` | `none` | UI tier (`high`, `low`, `none`) |
+| `AI_ENGINE` | *(auto)* | `onnx`, `hybrid`, `ollama`, `external`, or `none` |
+| `AI_GRID_SIZE` | `3` | VLM grid batching (`3` = 3×3, `2` = 2×2, `1` = gridless) |
+| `SAMPLE_INTERVAL_SEC` | `2` | Max seconds between sampled frames |
+| `SCENE_THRESHOLD` | `0.22` | FFmpeg scene-change sensitivity (`0` = fixed interval) |
+| `CONFIDENCE_THRESHOLD` | `0.65` | Minimum confidence (`0.30`–`0.95`) to flag a scene |
+| `OLLAMA_URL` | `""` | Ollama endpoint (e.g. `http://host.docker.internal:11434`) |
+| `OLLAMA_MODEL` | `qwen2.5vl:3b` | Ollama vision model tag |
+| `EXTERNAL_API_URL` | `""` | OpenAI-compatible `/v1` base URL |
+| `EXTERNAL_API_MODEL` | `gpt-4o-mini` | Vision model ID on the external API |
+| `CD_TMDB_API_KEY` | `""` | Optional TMDB v3 API key for posters & metadata |
+| `CD_HW_ACCEL` | `auto` | FFmpeg hardware acceleration (`auto`, `none`, `vaapi`, `nvenc`, `qsv`) |
