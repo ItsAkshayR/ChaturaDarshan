@@ -6,13 +6,20 @@ export function SetupPage() {
   const setUser = useAuthStore((s) => s.setUser);
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const passwordsMismatch = confirmPassword.length > 0 && password !== confirmPassword;
+
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
+    if (password !== confirmPassword) {
+      setError('Passwords do not match. Please re-enter them.');
+      return;
+    }
     setSubmitting(true);
     try {
       const { user } = await api.setupAdmin(username, password, pin);
@@ -58,6 +65,23 @@ export function SetupPage() {
               placeholder="Minimum 6 characters"
               className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
             />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-zinc-300">Confirm Admin Password</label>
+            <input
+              type="password"
+              required
+              minLength={6}
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              placeholder="Re-enter password"
+              className={`w-full rounded-lg border bg-zinc-950 px-3 py-2 text-sm text-white placeholder-zinc-500 focus:outline-none ${
+                passwordsMismatch ? 'border-red-500 focus:border-red-500' : 'border-zinc-700 focus:border-indigo-500'
+              }`}
+            />
+            {passwordsMismatch && (
+              <p className="mt-1 text-xs text-red-400">Passwords do not match.</p>
+            )}
           </div>
           <div>
             <label className="mb-1 block text-xs font-medium text-zinc-300">

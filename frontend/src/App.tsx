@@ -5,7 +5,9 @@ import { SetupPage } from './pages/SetupPage';
 import { LoginPage } from './pages/LoginPage';
 import { OnboardingPage } from './pages/OnboardingPage';
 import { Layout } from './components/Layout';
+import { ToastContainer } from './components/ToastContainer';
 import { LibraryPage } from './pages/LibraryPage';
+import { MediaDetailPage } from './pages/MediaDetailPage';
 import { DownloadsPage } from './pages/DownloadsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { PlayerPage } from './pages/PlayerPage';
@@ -31,16 +33,31 @@ export function App() {
   }
 
   if (setupRequired) {
-    return <SetupPage />;
+    return (
+      <>
+        <SetupPage />
+        <ToastContainer />
+      </>
+    );
   }
 
   if (!user) {
-    return <LoginPage />;
+    return (
+      <>
+        <LoginPage />
+        <ToastContainer />
+      </>
+    );
   }
 
   // Mandatory first-login filter preferences wizard
   if (!user.onboarding_completed) {
-    return <OnboardingPage />;
+    return (
+      <>
+        <OnboardingPage />
+        <ToastContainer />
+      </>
+    );
   }
 
   return (
@@ -48,12 +65,14 @@ export function App() {
       <Routes>
         <Route element={<Layout />}>
           <Route path="/" element={<LibraryPage />} />
+          <Route path="/media/:id" element={<MediaDetailPage />} />
           <Route path="/downloads" element={<DownloadsPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/play/:id" element={<PlayerPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
+      <ToastContainer />
     </BrowserRouter>
   );
 }

@@ -1,6 +1,8 @@
 import { ChangeEvent, FormEvent, useEffect, useState } from 'react';
-import { Download, Upload, Pause, Play, Trash2, Link2, Sparkles } from 'lucide-react';
+import { Download, Upload, Pause, Play, Trash2, Link2, Sparkles, XCircle, RotateCcw } from 'lucide-react';
 import { api, formatBytes, JobRow, TorrentSnapshot } from '../lib/api';
+import { useAuthStore } from '../store/auth';
+import { useToastStore } from '../store/toast';
 
 const STATUS_LABELS: Record<string, { label: string; color: string }> = {
   fetching_metadata: { label: 'Fetching Metadata', color: 'bg-zinc-700 text-zinc-200' },
@@ -12,6 +14,10 @@ const STATUS_LABELS: Record<string, { label: string; color: string }> = {
 };
 
 export function DownloadsPage() {
+  const user = useAuthStore((s) => s.user);
+  const isAdmin = user?.role === 'admin';
+  const showToast = useToastStore((s) => s.show);
+
   const [torrents, setTorrents] = useState<TorrentSnapshot[]>([]);
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [seedingPolicy, setSeedingPolicy] = useState('until_complete');
@@ -19,12 +25,13 @@ export function DownloadsPage() {
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
 
+  const refreshJobs = () => {
+    api.listJobs().then((r) => setJobs(r.jobs)).catch(() => {});
+  };
+
   useEffect(() => {
-    const loadJobs = () => {
-      api.listJobs().then((r) => setJobs(r.jobs)).catch(() => {});
-    };
-    loadJobs();
-    const jobTimer = setInterval(loadJobs, 3000);
+    refreshJobs();
+    const jobTimer = setInterval(refreshJobs, 2000);
 
     // Real-time SSE updates every 1s
     const es = new EventSource('/api/torrents/events', { withCredentials: true });
@@ -53,7 +60,28 @@ export function DownloadsPage() {
   const flash = (msg: string) => {
     setError('');
     setMessage(msg);
+    showToast(msg, 'success');
     setTimeout(() => setMessage(''), 3500);
+  };
+
+  const onCancelJob = async (jobId: string) => {
+    try {
+      await api.cancelJob(jobId);
+      refreshJobs();
+      showToast('Filter analysis job canceled.', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to cancel job', 'error');
+    }
+  };
+
+  const onRestartJob = async (jobId: string) => {
+    try {
+      await api.restartJob(jobId);
+      refreshJobs();
+      showToast('Filter analysis job restarted.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to restart job', 'error');
+    }
   };
 
   const onAddMagnet = async (e: FormEvent) => {
@@ -221,20 +249,45 @@ export function DownloadsPage() {
           ) : (
             jobs.map((j) => (
               <div key={j.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs">
-                <span className="font-medium">{j.title || j.media_file_id}</span>
-                <div className="flex items-center gap-3">
-                  <span className="text-zinc-500">{j.progress_pct}%</span>
+                <div className="min-w-0">
+                  <span className="font-medium">{j.title || j.media_file_id}</span>
+                  {j.error_msg && <span className="ml-2 text-[11px] text-zinc-500">({j.error_msg})</span>}
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <span className="font-mono text-zinc-500">{j.progress_pct}%</span>
                   <span
                     className={`rounded-full px-2 py-0.5 uppercase ${
                       j.status === 'completed'
                         ? 'bg-emerald-500/15 text-emerald-400'
                         : j.status === 'failed'
                         ? 'bg-red-500/15 text-red-400'
+                        : j.status === 'canceled'
+                        ? 'bg-amber-500/15 text-amber-400'
                         : 'bg-indigo-500/15 text-indigo-400'
                     }`}
                   >
                     {j.status}
                   </span>
+                  {isAdmin && (j.status === 'queued' || j.status === 'running') && (
+                    <button
+                      onClick={() => void onCancelJob(j.id)}
+                      title="Kill / Cancel job"
+                      className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] font-medium text-red-400 hover:bg-red-500/20"
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      Kill
+                    </button>
+                  )}
+                  {isAdmin && j.media_file_id && (j.status === 'completed' || j.status === 'failed' || j.status === 'canceled') && (
+                    <button
+                      onClick={() => void onRestartJob(j.id)}
+                      title="Restart scene filtering job"
+                      className="inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-1 text-[11px] font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5 text-indigo-400" />
+                      Restart
+                    </button>
+                  )}
                 </div>
               </div>
             ))

@@ -26,6 +26,44 @@ CUE_TIME_RE = re.compile(
 _pull_lock = threading.Lock()
 _pulling_models: set[str] = set()
 
+_progress_lock = threading.Lock()
+_job_progress: dict[str, int] = {}
+_canceled_jobs: set[str] = set()
+
+
+def set_job_progress(job_id: str, pct: int) -> None:
+    if not job_id:
+        return
+    with _progress_lock:
+        _job_progress[job_id] = max(0, min(100, int(pct)))
+
+
+def get_job_progress(job_id: str) -> int:
+    with _progress_lock:
+        return _job_progress.get(job_id, 0)
+
+
+def cancel_job(job_id: str) -> None:
+    if not job_id:
+        return
+    with _progress_lock:
+        _canceled_jobs.add(job_id)
+
+
+def is_job_canceled(job_id: str) -> bool:
+    if not job_id:
+        return False
+    with _progress_lock:
+        return job_id in _canceled_jobs
+
+
+def clear_job_progress(job_id: str) -> None:
+    if not job_id:
+        return
+    with _progress_lock:
+        _job_progress.pop(job_id, None)
+        _canceled_jobs.discard(job_id)
+
 
 def _to_ms(h: str, m: str, s: str, ms: str) -> int:
     return (int(h) * 3600 + int(m) * 60 + int(s)) * 1000 + int(ms)
@@ -227,6 +265,7 @@ def classify_chunks_ollama(
     model: str,
     interval_sec: int = 2,
     min_confidence: float = 0.65,
+    job_id: str = "",
 ) -> list[dict[str, Any]]:
     """
     Divides the video into low-resolution (384px wide) 1-2s chunks:
@@ -236,7 +275,9 @@ def classify_chunks_ollama(
     """
     if not ollama_url:
         return []
+    set_job_progress(job_id, 26)
     ensure_ollama_model(ollama_url, model)
+    set_job_progress(job_id, 28)
 
     main_prompt = _build_main_prompt()
     segments: list[dict[str, Any]] = []
@@ -268,10 +309,15 @@ def classify_chunks_ollama(
                     pts_times.append(float(m.group(1)))
 
         frames = sorted(Path(tmp).glob("chunk_*.jpg"))
+        total_frames = max(1, len(frames))
+        set_job_progress(job_id, 30)
         try:
             with httpx.Client(timeout=90.0) as client:
                 endpoint = f"{ollama_url.rstrip('/')}/api/generate"
                 for idx, frame in enumerate(frames):
+                    if is_job_canceled(job_id):
+                        break
+                    set_job_progress(job_id, 30 + int(((idx + 1) / total_frames) * 65))
                     img_b64 = base64.b64encode(frame.read_bytes()).decode("ascii")
                     try:
                         # Step 1: Fast 12-category check
@@ -376,6 +422,7 @@ def analyze_video(
     ollama_url: str = "",
     ollama_model: str = "",
     sample_interval_sec: int = 0,
+    job_id: str = "",
 ) -> dict[str, Any]:
     flash_thresh = float(os.getenv("FLASH_DELTA_THRESHOLD", "45"))
     effective_url = (ollama_url or os.getenv("OLLAMA_URL", "")).strip()
@@ -384,38 +431,135 @@ def analyze_video(
     env_interval = int(os.getenv("SAMPLE_INTERVAL_SEC", "2"))
     interval_sec = max(1, min(10, sample_interval_sec if sample_interval_sec > 0 else env_interval))
 
-    segments: list[dict[str, Any]] = []
-    segments.extend(detect_flashing_lights(video_path, flash_thresh))
-    segments.extend(scan_sidecar_subtitles(video_path, wordlist))
-    if effective_url:
-        segments.extend(
-            classify_chunks_ollama(
-                video_path,
-                effective_url,
-                effective_model,
-                interval_sec=interval_sec,
-                min_confidence=min_confidence_clamp(min_conf),
+    try:
+        set_job_progress(job_id, 25)
+        segments: list[dict[str, Any]] = []
+        segments.extend(detect_flashing_lights(video_path, flash_thresh))
+        segments.extend(scan_sidecar_subtitles(video_path, wordlist))
+        if effective_url:
+            segments.extend(
+                classify_chunks_ollama(
+                    video_path,
+                    effective_url,
+                    effective_model,
+                    interval_sec=interval_sec,
+                    min_confidence=min_confidence_clamp(min_conf),
+                    job_id=job_id,
+                )
             )
-        )
 
-    segments = merge_adjacent_segments(segments)
-    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    status = "local_ai_analyzed" if (segments or effective_url) else "generated_skeleton"
+        set_job_progress(job_id, 98)
+        segments = merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        status = "local_ai_analyzed" if (segments or effective_url) else "generated_skeleton"
 
-    return {
-        "schema_version": "2.0",
-        "media": {
-            "title": title,
-            "runtime_ms": runtime_ms,
-            "file_hash": file_hash,
-            "release_label": "",
-        },
-        "status": status,
-        "generated_at": now,
-        "updated_at": now,
-        "segments": segments,
-    }
+        return {
+            "schema_version": "2.0",
+            "media": {
+                "title": title,
+                "runtime_ms": runtime_ms,
+                "file_hash": file_hash,
+                "release_label": "",
+            },
+            "status": status,
+            "generated_at": now,
+            "updated_at": now,
+            "segments": segments,
+        }
+    finally:
+        clear_job_progress(job_id)
 
 
 def min_confidence_clamp(val: float) -> float:
     return max(0.1, min(0.99, val))
+
+
+def recheck_segment(
+    video_path: str,
+    start_sec: float,
+    end_sec: float,
+    category: str,
+    subcategory: str = "",
+    note: str = "",
+    ollama_url: str = "",
+    ollama_model: str = "",
+) -> dict[str, Any]:
+    effective_url = (ollama_url or os.getenv("OLLAMA_URL", "")).strip()
+    effective_model = (ollama_model or os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b")).strip()
+    if not effective_url:
+        return {
+            "ai_used": False,
+            "confirmed": True,
+            "explanation": "Ollama is not configured; cannot run AI re-verification.",
+        }
+
+    ensure_ollama_model(effective_url, effective_model)
+    clip_start = max(0.0, start_sec - 2.0)
+    clip_end = max(clip_start + 1.0, end_sec + 2.0)
+    duration = min(30.0, clip_end - clip_start)
+
+    target_desc = f"{category}" + (f" ({subcategory})" if subcategory else "")
+    prompt = (
+        f"A previous automated pass flagged this clip as '{target_desc}'"
+        + (f" with note: {note!r}. " if note else ". ")
+        + "Inspect these sequential video frames carefully. Is this category genuinely present, "
+        + "or is it a benign false positive (such as normal hugging, CPR, stage makeup, harmless props, or an unrelated scene)? "
+        + 'Respond strictly as JSON: {"confirmed": true|false, "explanation": "short 1-sentence reason"}.'
+    )
+
+    with tempfile.TemporaryDirectory(prefix="cd-recheck-") as tmp:
+        out_pat = os.path.join(tmp, "recheck_%04d.jpg")
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{clip_start:.2f}",
+            "-t", f"{duration:.2f}",
+            "-i", video_path,
+            "-vf", "fps=1,scale=512:-1",
+            "-q:v", "5",
+            out_pat,
+        ]
+        subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+        frames = sorted(Path(tmp).glob("recheck_*.jpg"))[:8]
+        if not frames:
+            return {
+                "ai_used": True,
+                "confirmed": True,
+                "explanation": "Could not extract frames for re-check; keeping segment for safety.",
+            }
+
+        images_b64 = [base64.b64encode(f.read_bytes()).decode("ascii") for f in frames]
+        endpoint = f"{effective_url.rstrip('/')}/api/generate"
+        try:
+            with httpx.Client(timeout=90.0) as client:
+                resp = client.post(
+                    endpoint,
+                    json={
+                        "model": effective_model,
+                        "prompt": prompt,
+                        "images": images_b64,
+                        "stream": False,
+                        "format": "json",
+                        "keep_alive": "1m",
+                    },
+                )
+                if resp.status_code != 200:
+                    return {
+                        "ai_used": True,
+                        "confirmed": True,
+                        "explanation": f"Ollama returned HTTP {resp.status_code}; keeping segment.",
+                    }
+                data = json.loads(resp.json().get("response", "{}"))
+                confirmed = bool(data.get("confirmed", True))
+                explanation = str(data.get("explanation", "")).strip() or (
+                    "AI confirmed the flagged content is present."
+                    if confirmed
+                    else "AI determined this segment is a false positive."
+                )
+                return {
+                    "ai_used": True,
+                    "confirmed": confirmed,
+                    "explanation": explanation[:240],
+                }
+        finally:
+            unload_ollama_model(effective_url, effective_model)
+

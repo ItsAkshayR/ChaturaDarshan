@@ -74,6 +74,21 @@ chmod +x scripts/install.sh
 
 Both wizards automatically verify Docker & Compose, present the 3 tiers above, check local/remote Ollama and model downloads, write `.env`, and start the stack. Open **`http://localhost:8080`** to create your Admin account!
 
+### Updating Existing Docker Installations
+
+To update an already-installed ChaturaDarshan Docker stack (preserving your `.env`, database, media, and `.filter.json` manifests):
+
+**Linux / macOS:**
+```bash
+chmod +x scripts/update.sh
+./scripts/update.sh
+```
+
+**Windows (PowerShell):**
+```powershell
+.\scripts\update.ps1
+```
+
 ---
 
 ## Fire TV Stick & Android TV App

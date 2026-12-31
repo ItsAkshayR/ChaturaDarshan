@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api, FilterAction, TAXONOMY_CATEGORIES } from '../lib/api';
 import { CategoryFilterEditor } from '../components/CategoryFilterEditor';
 import { useAuthStore } from '../store/auth';
+import { useToastStore } from '../store/toast';
 
 const AI_MODE_LABELS: Record<'high' | 'low' | 'none', string> = {
   high: 'High-End AI Mode — All 12 categories & sub-categories enabled',
@@ -11,6 +12,7 @@ const AI_MODE_LABELS: Record<'high' | 'low' | 'none', string> = {
 
 export function OnboardingPage() {
   const { user, setUser } = useAuthStore();
+  const showToast = useToastStore((s) => s.show);
   const [aiMode, setAiMode] = useState<'high' | 'low' | 'none'>('none');
   const [availableCats, setAvailableCats] = useState<string[]>(['language_religion']);
   const [rules, setRules] = useState<Record<string, FilterAction>>(() => {
@@ -48,11 +50,14 @@ export function OnboardingPage() {
     setError('');
     try {
       await api.saveFilterPrefs(rules);
+      showToast('Filter preferences saved!', 'success');
       if (user) {
         setUser({ ...user, onboarding_completed: true });
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save filter preferences');
+      const msg = err instanceof Error ? err.message : 'Failed to save filter preferences';
+      setError(msg);
+      showToast(msg, 'error');
     } finally {
       setSaving(false);
     }

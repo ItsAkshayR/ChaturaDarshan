@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import Hls from 'hls.js';
 import {
   ArrowLeft,
@@ -14,6 +14,17 @@ import {
   Sparkles,
   ListFilter,
   Play,
+  Pause,
+  Volume2,
+  VolumeX,
+  Maximize,
+  Minimize,
+  RotateCcw,
+  RotateCw,
+  Clock,
+  SkipForward,
+  Flag,
+  X,
 } from 'lucide-react';
 import {
   ACTION_LABELS,
@@ -21,6 +32,7 @@ import {
   FilterAction,
   FilterManifest,
   FilterSegment,
+  formatEndsAt,
   formatTimestamp,
   getCategoryLabel,
   getSubcategoryLabel,
@@ -28,6 +40,8 @@ import {
   StreamStartResponse,
   TAXONOMY_CATEGORIES,
 } from '../lib/api';
+import { useAuthStore } from '../store/auth';
+import { useToastStore } from '../store/toast';
 
 const ACTION_PRIORITY: Record<FilterAction, number> = {
   allow: 0,
@@ -40,6 +54,7 @@ const ACTION_PRIORITY: Record<FilterAction, number> = {
 };
 
 interface ActiveRule {
+  id: string;
   start_ms: number;
   end_ms: number;
   category: string;
@@ -57,11 +72,26 @@ function resolveSegmentAction(rules: Record<string, FilterAction>, category: str
 
 export function PlayerPage() {
   const { id } = useParams<{ id: string }>();
+  const [searchParams] = useSearchParams();
+  const user = useAuthStore((s) => s.user);
+  const addToast = useToastStore((s) => s.show);
+  const tParam = searchParams.get('t');
+  const previewParam = user?.role === 'admin' ? searchParams.get('preview') : null;
+  const parsedTSec = tParam !== null ? Number(tParam) : NaN;
+  const hasExplicitTSec = Number.isFinite(parsedTSec) && parsedTSec >= 0;
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const sessionIdRef = useRef<string | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
   const userMutedRef = useRef<boolean>(false);
   const filterMutedRef = useRef<boolean>(false);
+  const bypassedSegIdRef = useRef<string | null>(previewParam);
+
+  const [previewSeg, setPreviewSeg] = useState<FilterSegment | null>(null);
+  const [dismissedSkipBtn, setDismissedSkipBtn] = useState(false);
+  const [recheckingPreview, setRecheckingPreview] = useState(false);
 
   const [item, setItem] = useState<MediaItem | null>(null);
   const [streamInfo, setStreamInfo] = useState<StreamStartResponse | null>(null);
@@ -70,9 +100,22 @@ export function PlayerPage() {
   const [rules, setRules] = useState<Record<string, FilterAction>>({});
 
   const [selectedSub, setSelectedSub] = useState<string>('off');
+  const [showSubMenu, setShowSubMenu] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [dismissMissingWarn, setDismissMissingWarn] = useState(false);
+
+  // Custom Player UI state
+  const [playing, setPlaying] = useState(false);
+  const [currentTimeSec, setCurrentTimeSec] = useState(0);
+  const [mediaDurationSec, setMediaDurationSec] = useState(0);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [hoverSec, setHoverSec] = useState<number | null>(null);
+  const [hoverPct, setHoverPct] = useState(0);
+  const [nowTick, setNowTick] = useState(Date.now());
 
   // Real-time filter overlay state
   const [blackoutActive, setBlackoutActive] = useState(false);
@@ -93,6 +136,28 @@ export function PlayerPage() {
   const [editorMsg, setEditorMsg] = useState('');
   const [generating, setGenerating] = useState(false);
 
+  const revealControls = () => {
+    setControlsVisible(true);
+    if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    hideTimerRef.current = window.setTimeout(() => {
+      if (videoRef.current && !videoRef.current.paused) {
+        setControlsVisible(false);
+        setShowSubMenu(false);
+      }
+    }, 3000);
+  };
+
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 15000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    const onFs = () => setIsFullscreen(!!document.fullscreenElement);
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
   useEffect(() => {
     if (!id) return;
     let active = true;
@@ -111,13 +176,28 @@ export function PlayerPage() {
         setManifest(mf.manifest);
         setManifestStatus(mf.status);
 
-        const startSec = mediaItem.position_ms > 5000 && !mediaItem.completed ? mediaItem.position_ms / 1000 : 0;
+        if (previewParam && mf.manifest?.segments) {
+          const targetSeg = mf.manifest.segments.find((s) => s.id === previewParam) || null;
+          bypassedSegIdRef.current = targetSeg ? targetSeg.id : null;
+          setPreviewSeg(targetSeg);
+          setDismissedSkipBtn(false);
+        } else {
+          bypassedSegIdRef.current = null;
+          setPreviewSeg(null);
+        }
+
+        const startSec = hasExplicitTSec
+          ? parsedTSec
+          : mediaItem.position_ms > 5000 && !mediaItem.completed
+            ? mediaItem.position_ms / 1000
+            : 0;
         const stream = await api.startStream(mediaItem.file_id, startSec);
         if (!active) {
           if (stream.session_id) void api.stopHLS(stream.session_id);
           return;
         }
         setStreamInfo(stream);
+        setCurrentTimeSec(startSec);
         sessionIdRef.current = stream.session_id || null;
       } catch (err) {
         if (active) setError(err instanceof Error ? err.message : 'Unable to start playback');
@@ -149,6 +229,7 @@ export function PlayerPage() {
       const action = resolveSegmentAction(rules, seg.category, seg.subcategory);
       if (action === 'allow' || seg.end_ms <= seg.start_ms) continue;
       list.push({
+        id: seg.id,
         start_ms: seg.start_ms,
         end_ms: seg.end_ms,
         category: seg.category,
@@ -160,7 +241,6 @@ export function PlayerPage() {
     return list;
   }, [manifest, rules]);
 
-  // Group counts for the Per-Video Scene Breakdown Dashboard
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const seg of manifest?.segments || []) {
@@ -185,24 +265,36 @@ export function PlayerPage() {
     }
     if (streamInfo.mode === 'direct_play') {
       video.src = streamInfo.url;
-      if (item && item.position_ms > 5000 && !item.completed) {
-        video.addEventListener('loadedmetadata', () => { video.currentTime = item.position_ms / 1000; }, { once: true });
+      const resumeSec = hasExplicitTSec
+        ? parsedTSec
+        : item && item.position_ms > 5000 && !item.completed && !streamInfo.start_sec
+          ? item.position_ms / 1000
+          : 0;
+      if (resumeSec > 0 && !streamInfo.start_sec) {
+        video.addEventListener('loadedmetadata', () => {
+          video.currentTime = resumeSec;
+        }, { once: true });
       }
+      void video.play().catch(() => {});
       return;
     }
     if (Hls.isSupported()) {
       const hls = new Hls({ enableWorker: true, lowLatencyMode: false });
       hls.loadSource(streamInfo.url);
       hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        void video.play().catch(() => {});
+      });
       hlsRef.current = hls;
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = streamInfo.url;
+      void video.play().catch(() => {});
     } else {
       setError('This browser does not support HLS playback.');
     }
   }, [streamInfo, item]);
 
-  // Millisecond-accurate Scene Filtering Engine (requestAnimationFrame loop)
+  // Millisecond-accurate Scene Filtering Engine + custom player clock sync
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -211,11 +303,24 @@ export function PlayerPage() {
     let rafId = 0;
 
     const tick = () => {
+      const absSec = (video.currentTime * 1000 + offsetMs) / 1000;
+      setCurrentTimeSec(absSec);
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        setMediaDurationSec((streamInfo?.start_sec || 0) + video.duration);
+      }
+      setPlaying(!video.paused && !video.ended);
+
       if (!editorOpen && activeTimeline.length > 0 && !video.seeking) {
-        const nowMs = video.currentTime * 1000 + offsetMs;
+        const nowMs = absSec * 1000;
+        if (previewSeg && (nowMs >= previewSeg.end_ms || nowMs < Math.max(0, previewSeg.start_ms - 15000))) {
+          bypassedSegIdRef.current = null;
+          setPreviewSeg(null);
+        }
+
         let winning: ActiveRule | null = null;
 
         for (const r of activeTimeline) {
+          if (bypassedSegIdRef.current && r.id === bypassedSegIdRef.current) continue;
           if (nowMs >= r.start_ms && nowMs < r.end_ms) {
             if (!winning || ACTION_PRIORITY[r.action] > ACTION_PRIORITY[winning.action]) {
               winning = r;
@@ -273,23 +378,105 @@ export function PlayerPage() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [activeTimeline, editorOpen, streamInfo]);
+  }, [activeTimeline, editorOpen, streamInfo, previewSeg]);
 
-  // Keyboard shortcuts for Timestamp Editor ([ start, ] end)
+  // True full movie duration (fixes HLS live/event buffered duration showing 10-15m instead of 2h+)
+  const trueDurationSec = useMemo(() => {
+    const runtimeSec = item?.runtime_ms ? item.runtime_ms / 1000 : 0;
+    return Math.max(runtimeSec, mediaDurationSec, 1);
+  }, [item?.runtime_ms, mediaDurationSec]);
+
+  const remainingMs = Math.max(0, (trueDurationSec - currentTimeSec) * 1000);
+  const endsAtClock = remainingMs > 1000 ? formatEndsAt(remainingMs + (nowTick - nowTick)) : '';
+
+  const seekToAbsSec = async (targetSec: number) => {
+    const video = videoRef.current;
+    if (!video || !item) return;
+    const clamped = Math.max(0, Math.min(trueDurationSec - 0.5, targetSec));
+    const offsetSec = streamInfo?.start_sec || 0;
+
+    if (streamInfo?.mode === 'direct_play') {
+      video.currentTime = clamped;
+      return;
+    }
+
+    // For HLS: if target falls inside already-generated segments, seek natively; otherwise restart FFmpeg at -ss
+    const relTarget = clamped - offsetSec;
+    const bufferedMax = Number.isFinite(video.duration) ? video.duration : 0;
+    if (relTarget >= 0 && relTarget <= bufferedMax - 1) {
+      video.currentTime = relTarget;
+      return;
+    }
+
+    if (sessionIdRef.current) {
+      void api.stopHLS(sessionIdRef.current);
+      sessionIdRef.current = null;
+    }
+    const nextStream = await api.startStream(item.file_id, clamped);
+    sessionIdRef.current = nextStream.session_id || null;
+    setStreamInfo(nextStream);
+    setCurrentTimeSec(clamped);
+  };
+
+  const togglePlay = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) {
+      void v.play().catch(() => {});
+    } else {
+      v.pause();
+    }
+    revealControls();
+  };
+
+  const toggleMute = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.muted = !v.muted;
+    userMutedRef.current = v.muted;
+    setMuted(v.muted);
+  };
+
+  const toggleFullscreen = () => {
+    const el = containerRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen();
+    } else {
+      void el.requestFullscreen();
+    }
+  };
+
+  // Keyboard shortcuts (Player + Timestamp Editor)
   useEffect(() => {
-    if (!editorOpen) return;
     const onKey = (e: KeyboardEvent) => {
       const video = videoRef.current;
       if (!video) return;
       if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'SELECT') return;
-      const offsetMs = (streamInfo?.start_sec || 0) * 1000;
-      const nowMs = Math.floor(video.currentTime * 1000 + offsetMs);
-      if (e.key === '[') setMarkStart(nowMs);
-      else if (e.key === ']') setMarkEnd(nowMs);
+      if (editorOpen) {
+        const offsetMs = (streamInfo?.start_sec || 0) * 1000;
+        const nowMs = Math.floor(video.currentTime * 1000 + offsetMs);
+        if (e.key === '[') { setMarkStart(nowMs); return; }
+        if (e.key === ']') { setMarkEnd(nowMs); return; }
+      }
+      if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        void seekToAbsSec(currentTimeSec + 10);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        void seekToAbsSec(currentTimeSec - 10);
+      } else if (e.key.toLowerCase() === 'm') {
+        toggleMute();
+      } else if (e.key.toLowerCase() === 'f') {
+        toggleFullscreen();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editorOpen, streamInfo]);
+  }, [editorOpen, streamInfo, currentTimeSec, trueDurationSec]);
 
   // Save watch progress periodically
   useEffect(() => {
@@ -299,20 +486,12 @@ export function PlayerPage() {
     const timer = setInterval(() => {
       if (video.paused || video.currentTime <= 0) return;
       const posMs = Math.floor((video.currentTime + offset) * 1000);
-      const durMs = item?.runtime_ms || (Number.isFinite(video.duration) ? video.duration * 1000 : 0);
+      const durMs = trueDurationSec * 1000;
       const completed = durMs > 0 && posMs / durMs > 0.92;
       void api.saveProgress(id, posMs, completed);
     }, 10000);
     return () => clearInterval(timer);
-  }, [id, item, streamInfo]);
-
-  const jumpToMS = (ms: number) => {
-    const video = videoRef.current;
-    if (!video) return;
-    const offsetMs = (streamInfo?.start_sec || 0) * 1000;
-    video.currentTime = Math.max(0, (ms - offsetMs) / 1000);
-    void video.play().catch(() => {});
-  };
+  }, [id, trueDurationSec, streamInfo]);
 
   const onGenerateNow = async () => {
     if (!item) return;
@@ -320,6 +499,7 @@ export function PlayerPage() {
     setEditorMsg('Generating .filter.json…');
     try {
       await api.generateManifest(item.file_id);
+      useToastStore.getState().show('Filter analysis job queued.', 'info');
       setTimeout(async () => {
         const mf = await api.getManifest(item.file_id);
         setManifest(mf.manifest);
@@ -329,7 +509,9 @@ export function PlayerPage() {
       }, 1800);
     } catch (err) {
       setGenerating(false);
-      setEditorMsg(err instanceof Error ? err.message : 'Generation failed');
+      const msg = err instanceof Error ? err.message : 'Generation failed';
+      setEditorMsg(msg);
+      useToastStore.getState().show(msg, 'error');
     }
   };
 
@@ -376,13 +558,17 @@ export function PlayerPage() {
       setManifest(res.manifest);
       setManifestStatus('present');
       setEditorMsg('Saved directly to .filter.json in media folder.');
+      useToastStore.getState().show('Saved timestamps to .filter.json!', 'success');
     } catch (err) {
-      setEditorMsg(err instanceof Error ? err.message : 'Failed to save manifest');
+      const msg = err instanceof Error ? err.message : 'Failed to save manifest';
+      setEditorMsg(msg);
+      useToastStore.getState().show(msg, 'error');
     }
   };
 
   const missingManifest = manifestStatus === 'missing';
-  const durationMs = item?.runtime_ms || 1;
+  const durationMs = trueDurationSec * 1000;
+  const progressPct = Math.min(100, Math.max(0, (currentTimeSec / trueDurationSec) * 100));
   const currentEditorCat = TAXONOMY_CATEGORIES.find((c) => c.id === editCategory) || TAXONOMY_CATEGORIES[0];
 
   return (
@@ -390,11 +576,11 @@ export function PlayerPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <Link
-            to="/"
+            to={item ? `/media/${item.id}` : '/'}
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-zinc-100 px-3 py-1.5 text-xs font-medium hover:bg-zinc-200 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            Library
+            Details
           </Link>
           <div>
             <h1 className="text-lg font-semibold">{item?.title || 'Player'}</h1>
@@ -475,18 +661,24 @@ export function PlayerPage() {
         <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-4 text-sm text-red-400">{error}</div>
       )}
 
-      {/* Video Player Canvas + Blackout / Blur / Skip Overlays */}
-      <div className="relative overflow-hidden rounded-2xl border border-zinc-800 bg-black shadow-2xl">
+      {/* Custom Modern Video Player */}
+      <div
+        ref={containerRef}
+        onMouseMove={revealControls}
+        onMouseLeave={() => playing && setControlsVisible(false)}
+        className="group relative overflow-hidden rounded-2xl border border-zinc-800 bg-black shadow-2xl select-none"
+      >
         {loading ? (
           <div className="flex aspect-video items-center justify-center text-sm text-zinc-400">Preparing stream…</div>
         ) : (
           <video
             ref={videoRef}
-            controls
             playsInline
             crossOrigin="use-credentials"
+            onClick={togglePlay}
+            onDoubleClick={toggleFullscreen}
             style={blurActive ? { filter: 'blur(28px)' } : undefined}
-            className="aspect-video w-full bg-black transition-[filter] duration-150"
+            className="aspect-video w-full bg-black cursor-pointer transition-[filter] duration-150"
           >
             {item?.subtitle_tracks
               ?.filter((t) => selectedSub === String(t.index))
@@ -529,57 +721,245 @@ export function PlayerPage() {
 
         {/* Non-blocking Skip toast */}
         {skipToast && (
-          <div className="pointer-events-none absolute right-4 top-4 rounded-lg bg-zinc-900/90 border border-indigo-500/40 px-3 py-1.5 text-xs font-medium text-indigo-200 shadow-lg">
+          <div className="pointer-events-none absolute right-4 top-14 rounded-lg bg-zinc-900/90 border border-indigo-500/40 px-3 py-1.5 text-xs font-medium text-indigo-200 shadow-lg">
             {skipToast}
           </div>
         )}
-      </div>
 
-      {/* Color-coded timeline marker bar */}
-      {manifest && manifest.segments.length > 0 && durationMs > 1 && (
-        <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-zinc-300 dark:bg-zinc-800" title="Filtered scene markers">
-          {manifest.segments.map((seg) => {
-            const left = Math.min(100, (seg.start_ms / durationMs) * 100);
-            const width = Math.max(0.6, ((seg.end_ms - seg.start_ms) / durationMs) * 100);
-            const label = getSubcategoryLabel(seg.category, seg.subcategory) || getCategoryLabel(seg.category);
-            return (
-              <div
-                key={seg.id}
-                title={`${label}: ${formatTimestamp(seg.start_ms)} – ${formatTimestamp(seg.end_ms)}`}
-                className="absolute top-0 h-full bg-amber-500/90"
-                style={{ left: `${left}%`, width: `${width}%` }}
-              />
-            );
-          })}
+        {/* Admin Preview floating Skip Scene + Close + Report False Positive pill */}
+        {previewSeg &&
+          !dismissedSkipBtn &&
+          currentTimeSec * 1000 >= previewSeg.start_ms - 3500 &&
+          currentTimeSec * 1000 < previewSeg.end_ms && (
+            <div className="absolute bottom-24 right-4 z-20 flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-zinc-950/90 p-1.5 text-xs text-white shadow-2xl backdrop-blur">
+              <button
+                type="button"
+                onClick={() => {
+                  const targetSec = (previewSeg.end_ms + 50) / 1000;
+                  bypassedSegIdRef.current = null;
+                  setPreviewSeg(null);
+                  void seekToAbsSec(targetSec);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-amber-400"
+              >
+                <SkipForward className="h-3.5 w-3.5" />
+                Skip Scene
+              </button>
+              <button
+                type="button"
+                disabled={recheckingPreview}
+                onClick={async () => {
+                  if (!item) return;
+                  setRecheckingPreview(true);
+                  try {
+                    const res = await api.recheckSegment(item.file_id, previewSeg.id);
+                    if (res.manifest) setManifest(res.manifest);
+                    if (res.removed) {
+                      bypassedSegIdRef.current = null;
+                      setPreviewSeg(null);
+                      addToast(res.explanation || 'AI confirmed false positive and removed segment.', 'success');
+                    } else {
+                      addToast(res.explanation || 'AI confirmed this scene.', 'info');
+                    }
+                  } catch (err) {
+                    addToast(err instanceof Error ? err.message : 'AI re-check failed', 'error');
+                  } finally {
+                    setRecheckingPreview(false);
+                  }
+                }}
+                title="Report false positive to AI"
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+              >
+                <Flag className="h-3.5 w-3.5 text-amber-400" />
+                {recheckingPreview ? 'Checking…' : 'False Positive'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedSkipBtn(true)}
+                aria-label="Close skip button"
+                title="Hide skip button for this scene"
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+        {/* Top Gradient Bar: Title + Ends At Clock */}
+        <div
+          className={`absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/85 via-black/40 to-transparent px-5 py-4 text-white transition-opacity duration-200 ${
+            controlsVisible || !playing ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <div className="min-w-0">
+            <div className="truncate text-sm font-semibold">{item?.title}</div>
+          </div>
+          {endsAtClock && (
+            <div className="inline-flex items-center gap-1.5 rounded-full bg-white/10 backdrop-blur px-3 py-1 text-xs font-medium text-indigo-200">
+              <Clock className="h-3.5 w-3.5 text-indigo-400" />
+              Ends at {endsAtClock}
+            </div>
+          )}
         </div>
-      )}
 
-      {/* Subtitle Selector */}
-      {item?.subtitle_tracks && item.subtitle_tracks.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 py-3 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">
-          <Subtitles className="h-4 w-4 text-zinc-400" />
-          <span className="text-zinc-500">Subtitles:</span>
-          <button
-            onClick={() => setSelectedSub('off')}
-            className={`rounded-md px-2.5 py-1 transition ${
-              selectedSub === 'off' ? 'bg-indigo-600 text-white' : 'bg-zinc-200 dark:bg-zinc-800'
-            }`}
+        {/* Bottom Custom Controller Bar */}
+        <div
+          className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-4 pb-4 pt-10 text-white transition-opacity duration-200 ${
+            controlsVisible || !playing ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          {/* Interactive Full-Movie Seekbar with Filter Markers */}
+          <div
+            className="relative mb-3 h-3 cursor-pointer flex items-center group/bar"
+            onMouseMove={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              setHoverPct(pct * 100);
+              setHoverSec(pct * trueDurationSec);
+            }}
+            onMouseLeave={() => setHoverSec(null)}
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              void seekToAbsSec(pct * trueDurationSec);
+            }}
           >
-            Off
-          </button>
-          {item.subtitle_tracks.map((t) => (
-            <button
-              key={t.index}
-              onClick={() => setSelectedSub(String(t.index))}
-              className={`rounded-md px-2.5 py-1 transition ${
-                selectedSub === String(t.index) ? 'bg-indigo-600 text-white' : 'bg-zinc-200 dark:bg-zinc-800'
-              }`}
-            >
-              {t.title || t.language || `Track ${t.index}`} ({t.codec})
-            </button>
-          ))}
+            {hoverSec !== null && (
+              <div
+                className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded bg-zinc-900/95 px-2 py-0.5 text-[11px] font-mono text-white shadow"
+                style={{ left: `${hoverPct}%` }}
+              >
+                {formatTimestamp(hoverSec * 1000)}
+              </div>
+            )}
+            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-white/25 transition-all group-hover/bar:h-2">
+              <div className="h-full bg-indigo-500" style={{ width: `${progressPct}%` }} />
+              {manifest?.segments.map((seg) => {
+                const left = Math.min(100, (seg.start_ms / durationMs) * 100);
+                const width = Math.max(0.4, ((seg.end_ms - seg.start_ms) / durationMs) * 100);
+                return (
+                  <div
+                    key={seg.id}
+                    className="absolute top-0 h-full bg-amber-400/90"
+                    style={{ left: `${left}%`, width: `${width}%` }}
+                  />
+                );
+              })}
+            </div>
+            <div
+              className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-white shadow opacity-0 group-hover/bar:opacity-100 transition-opacity"
+              style={{ left: `${progressPct}%` }}
+            />
+          </div>
+
+          {/* Controls Row */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 sm:gap-3">
+              <button
+                onClick={togglePlay}
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-black transition hover:scale-105"
+                title="Play / Pause (Space)"
+              >
+                {playing ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current ml-0.5" />}
+              </button>
+              <button
+                onClick={() => void seekToAbsSec(currentTimeSec - 10)}
+                className="rounded-lg p-1.5 hover:bg-white/15"
+                title="Rewind 10s"
+              >
+                <RotateCcw className="h-4 w-4" />
+              </button>
+              <button
+                onClick={() => void seekToAbsSec(currentTimeSec + 10)}
+                className="rounded-lg p-1.5 hover:bg-white/15"
+                title="Forward 10s"
+              >
+                <RotateCw className="h-4 w-4" />
+              </button>
+
+              {/* Volume */}
+              <div className="hidden sm:flex items-center gap-1.5">
+                <button onClick={toggleMute} className="rounded-lg p-1.5 hover:bg-white/15" title="Mute (M)">
+                  {muted || volume === 0 ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={muted ? 0 : volume}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    setVolume(val);
+                    if (videoRef.current) {
+                      videoRef.current.volume = val;
+                      videoRef.current.muted = val === 0;
+                      userMutedRef.current = val === 0;
+                      setMuted(val === 0);
+                    }
+                  }}
+                  className="w-20 accent-indigo-500 cursor-pointer"
+                />
+              </div>
+
+              {/* Current / True Movie Duration */}
+              <span className="font-mono text-xs text-zinc-200">
+                {formatTimestamp(currentTimeSec * 1000)} <span className="text-zinc-400">/</span>{' '}
+                {formatTimestamp(trueDurationSec * 1000)}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 relative">
+              {endsAtClock && (
+                <span className="hidden md:inline-block text-xs text-indigo-300 font-medium">
+                  Ends {endsAtClock}
+                </span>
+              )}
+              {item?.subtitle_tracks && item.subtitle_tracks.length > 0 && (
+                <div className="relative">
+                  <button
+                    onClick={() => setShowSubMenu((v) => !v)}
+                    className={`rounded-lg p-1.5 hover:bg-white/15 ${selectedSub !== 'off' ? 'text-indigo-400' : ''}`}
+                    title="Subtitles"
+                  >
+                    <Subtitles className="h-4 w-4" />
+                  </button>
+                  {showSubMenu && (
+                    <div className="absolute bottom-10 right-0 z-20 w-48 rounded-xl border border-zinc-700 bg-zinc-900/95 p-1.5 text-xs shadow-xl">
+                      <button
+                        onClick={() => { setSelectedSub('off'); setShowSubMenu(false); }}
+                        className={`block w-full rounded-lg px-2.5 py-1.5 text-left ${
+                          selectedSub === 'off' ? 'bg-indigo-600 text-white' : 'hover:bg-zinc-800'
+                        }`}
+                      >
+                        Off
+                      </button>
+                      {item.subtitle_tracks.map((t) => (
+                        <button
+                          key={t.index}
+                          onClick={() => { setSelectedSub(String(t.index)); setShowSubMenu(false); }}
+                          className={`block w-full truncate rounded-lg px-2.5 py-1.5 text-left ${
+                            selectedSub === String(t.index) ? 'bg-indigo-600 text-white' : 'hover:bg-zinc-800'
+                          }`}
+                        >
+                          {t.title || t.language || `Track ${t.index}`} ({t.codec})
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              <button
+                onClick={toggleFullscreen}
+                className="rounded-lg p-1.5 hover:bg-white/15"
+                title="Fullscreen (F)"
+              >
+                {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
+              </button>
+            </div>
+          </div>
         </div>
-      )}
+      </div>
 
       {/* Built-in Timestamp Editor Panel */}
       {editorOpen && (
@@ -614,20 +994,14 @@ export function PlayerPage() {
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-6">
             <button
               type="button"
-              onClick={() => {
-                const v = videoRef.current;
-                if (v) setMarkStart(Math.floor(v.currentTime * 1000 + (streamInfo?.start_sec || 0) * 1000));
-              }}
+              onClick={() => setMarkStart(Math.floor(currentTimeSec * 1000))}
               className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-xs font-medium dark:border-zinc-700 dark:bg-zinc-950"
             >
               Start: {markStart !== null ? formatTimestamp(markStart) : 'Click / ['}
             </button>
             <button
               type="button"
-              onClick={() => {
-                const v = videoRef.current;
-                if (v) setMarkEnd(Math.floor(v.currentTime * 1000 + (streamInfo?.start_sec || 0) * 1000));
-              }}
+              onClick={() => setMarkEnd(Math.floor(currentTimeSec * 1000))}
               className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-xs font-medium dark:border-zinc-700 dark:bg-zinc-950"
             >
               End: {markEnd !== null ? formatTimestamp(markEnd) : 'Click / ]'}
@@ -700,7 +1074,6 @@ export function PlayerPage() {
           )}
         </div>
 
-        {/* Category Summary Chips */}
         {manifest && manifest.segments.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
             <button
@@ -729,7 +1102,6 @@ export function PlayerPage() {
           </div>
         )}
 
-        {/* Scene List */}
         <div className="max-h-72 overflow-y-auto divide-y divide-zinc-200 rounded-lg border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
           {!manifest?.segments?.length ? (
             <div className="p-4 text-xs text-zinc-500">
@@ -769,7 +1141,7 @@ export function PlayerPage() {
                       {ACTION_LABELS[userAction]}
                     </span>
                     <button
-                      onClick={() => jumpToMS(seg.start_ms)}
+                      onClick={() => void seekToAbsSec(seg.start_ms / 1000)}
                       className="inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-1 text-[11px] hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
                       title="Jump to scene"
                     >

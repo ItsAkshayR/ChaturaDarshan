@@ -258,24 +258,26 @@ func ScanSubtitleFile(subPath string, terms []string, padBeforeMS, padAfterMS in
 
 // JobRunner executes async .filter.json generation jobs via Local AI worker or built-in fallback.
 type JobRunner struct {
-	db          *sql.DB
-	defaultURL  string
-	httpClient  *http.Client
-	mu          sync.Mutex
-	queue       chan string
-	stopCh      chan struct{}
-	initialized bool
+	db            *sql.DB
+	defaultURL    string
+	httpClient    *http.Client
+	mu            sync.Mutex
+	queue         chan string
+	activeCancels map[string]context.CancelFunc
+	stopCh        chan struct{}
+	initialized   bool
 }
 
 // NewJobRunner creates and starts a single-concurrency background job runner.
 func NewJobRunner(conn *sql.DB, defaultAIWorkerURL string) *JobRunner {
 	r := &JobRunner{
-		db:          conn,
-		defaultURL:  strings.TrimRight(defaultAIWorkerURL, "/"),
-		httpClient:  &http.Client{Timeout: 30 * time.Minute},
-		queue:       make(chan string, 128),
-		stopCh:      make(chan struct{}),
-		initialized: true,
+		db:            conn,
+		defaultURL:    strings.TrimRight(defaultAIWorkerURL, "/"),
+		httpClient:    &http.Client{Timeout: 2 * time.Hour},
+		queue:         make(chan string, 128),
+		activeCancels: make(map[string]context.CancelFunc),
+		stopCh:        make(chan struct{}),
+		initialized:   true,
 	}
 	go r.loop()
 	return r
@@ -313,6 +315,61 @@ func (r *JobRunner) Enqueue(ctx context.Context, mediaFileID string) (string, er
 	return jobID, nil
 }
 
+// CancelJob cancels a queued or running job and notifies the AI worker to stop immediately.
+func (r *JobRunner) CancelJob(jobID string) error {
+	var fileID, status, filterPath string
+	err := r.db.QueryRow(`
+		SELECT COALESCE(j.media_file_id, ''), j.status, COALESCE(mf.filter_json_path, '')
+		FROM jobs j
+		LEFT JOIN media_files mf ON mf.id = j.media_file_id
+		WHERE j.id = ?
+	`, jobID).Scan(&fileID, &status, &filterPath)
+	if err != nil {
+		return fmt.Errorf("job not found")
+	}
+	if status != "queued" && status != "running" {
+		return fmt.Errorf("job is already %s", status)
+	}
+
+	_, _ = r.db.Exec(`UPDATE jobs SET status = 'canceled', error_msg = 'Canceled by admin', updated_at = datetime('now') WHERE id = ?`, jobID)
+	if fileID != "" {
+		nextStatus := "missing"
+		if filterPath != "" {
+			if st, err := os.Stat(filterPath); err == nil && !st.IsDir() {
+				nextStatus = "present"
+			}
+		}
+		_, _ = r.db.Exec(`UPDATE media_files SET filter_status = ? WHERE id = ?`, nextStatus, fileID)
+	}
+
+	r.mu.Lock()
+	cancelFn, ok := r.activeCancels[jobID]
+	r.mu.Unlock()
+	if ok && cancelFn != nil {
+		cancelFn()
+	}
+
+	if workerURL := r.aiWorkerURL(); workerURL != "" {
+		go func() {
+			c := &http.Client{Timeout: 5 * time.Second}
+			resp, err := c.Post(workerURL+"/cancel/"+jobID, "application/json", nil)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+	}
+	return nil
+}
+
+// RestartJob enqueues a fresh scene-filtering job for the same media file.
+func (r *JobRunner) RestartJob(ctx context.Context, jobID string) (string, error) {
+	var fileID string
+	if err := r.db.QueryRowContext(ctx, `SELECT COALESCE(media_file_id, '') FROM jobs WHERE id = ?`, jobID).Scan(&fileID); err != nil || fileID == "" {
+		return "", fmt.Errorf("job or media file not found")
+	}
+	return r.Enqueue(ctx, fileID)
+}
+
 func (r *JobRunner) loop() {
 	for {
 		select {
@@ -338,10 +395,24 @@ func (r *JobRunner) aiWorkerURL() string {
 }
 
 func (r *JobRunner) processJob(jobID string) {
-	var fileID string
-	if err := r.db.QueryRow(`SELECT COALESCE(media_file_id, '') FROM jobs WHERE id = ?`, jobID).Scan(&fileID); err != nil || fileID == "" {
+	var fileID, curStatus string
+	if err := r.db.QueryRow(`SELECT COALESCE(media_file_id, ''), status FROM jobs WHERE id = ?`, jobID).Scan(&fileID, &curStatus); err != nil || fileID == "" {
 		return
 	}
+	if curStatus == "canceled" {
+		return
+	}
+
+	jobCtx, cancel := context.WithCancel(context.Background())
+	r.mu.Lock()
+	r.activeCancels[jobID] = cancel
+	r.mu.Unlock()
+	defer func() {
+		cancel()
+		r.mu.Lock()
+		delete(r.activeCancels, jobID)
+		r.mu.Unlock()
+	}()
 
 	_, _ = r.db.Exec(`UPDATE jobs SET status = 'running', progress_pct = 10, updated_at = datetime('now') WHERE id = ?`, jobID)
 	_, _ = r.db.Exec(`UPDATE media_files SET filter_status = 'analyzing' WHERE id = ?`, fileID)
@@ -380,7 +451,10 @@ func (r *JobRunner) processJob(jobID string) {
 	// 1. Try Local AI Worker microservice if configured
 	if workerURL := r.aiWorkerURL(); workerURL != "" {
 		_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 25, updated_at = datetime('now') WHERE id = ?`, jobID)
-		manifest, err := r.callAIWorker(workerURL, filePath, filterPath, title, fileHash, runtimeMS, terms)
+		manifest, err := r.callAIWorker(jobCtx, jobID, workerURL, filePath, filterPath, title, fileHash, runtimeMS, terms)
+		if jobCtx.Err() == context.Canceled {
+			return
+		}
 		if err == nil && manifest != nil {
 			if err := WriteManifest(filterPath, manifest); err != nil {
 				r.failJob(jobID, fileID, fmt.Sprintf("write manifest: %v", err))
@@ -409,7 +483,7 @@ func (r *JobRunner) processJob(jobID string) {
 	}
 
 	manifest := &Manifest{
-		SchemaVersion: "1.0",
+		SchemaVersion: "2.0",
 		Media: ManifestMedia{
 			Title:     title,
 			RuntimeMS: runtimeMS,
@@ -434,9 +508,10 @@ func (r *JobRunner) ollamaOverrides() (string, string, int) {
 	return strings.TrimSpace(u), strings.TrimSpace(m), interval
 }
 
-func (r *JobRunner) callAIWorker(workerURL, filePath, outputPath, title, fileHash string, runtimeMS int64, terms []string) (*Manifest, error) {
+func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath, outputPath, title, fileHash string, runtimeMS int64, terms []string) (*Manifest, error) {
 	ollamaURL, ollamaModel, sampleInterval := r.ollamaOverrides()
 	payload := map[string]any{
+		"job_id":              jobID,
 		"video_path":          filePath,
 		"output_path":         outputPath,
 		"title":               title,
@@ -451,7 +526,37 @@ func (r *JobRunner) callAIWorker(workerURL, filePath, outputPath, title, fileHas
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(http.MethodPost, workerURL+"/analyze", bytes.NewReader(body))
+
+	// Poll ai-worker /progress/{jobID} every 2s so the UI updates live instead of sitting at 25%.
+	pollStop := make(chan struct{})
+	defer close(pollStop)
+	go func() {
+		client := &http.Client{Timeout: 3 * time.Second}
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-pollStop:
+				return
+			case <-ticker.C:
+				resp, err := client.Get(workerURL + "/progress/" + jobID)
+				if err != nil {
+					continue
+				}
+				var p struct {
+					ProgressPct int `json:"progress_pct"`
+				}
+				if err := json.NewDecoder(resp.Body).Decode(&p); err == nil && p.ProgressPct > 25 && p.ProgressPct < 100 {
+					_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = ?, updated_at = datetime('now') WHERE id = ? AND status = 'running'`, p.ProgressPct, jobID)
+				}
+				_ = resp.Body.Close()
+			}
+		}
+	}()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, workerURL+"/analyze", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -484,3 +589,128 @@ func (r *JobRunner) failJob(jobID, fileID, msg string) {
 	_, _ = r.db.Exec(`UPDATE jobs SET status = 'failed', error_msg = ?, updated_at = datetime('now') WHERE id = ?`, msg, jobID)
 	_, _ = r.db.Exec(`UPDATE media_files SET filter_status = 'error' WHERE id = ?`, fileID)
 }
+
+// RecheckResult describes the outcome of a targeted AI false-positive review.
+type RecheckResult struct {
+	AIUsed      bool      `json:"ai_used"`
+	Confirmed   bool      `json:"confirmed"`
+	Removed     bool      `json:"removed"`
+	Explanation string    `json:"explanation"`
+	Manifest    *Manifest `json:"manifest,omitempty"`
+}
+
+// RemoveSegment deletes a segment by ID from a .filter.json manifest on disk.
+func RemoveSegment(filterPath, segID string) (*Manifest, bool, error) {
+	m, err := ReadManifest(filterPath)
+	if err != nil {
+		return nil, false, err
+	}
+	kept := make([]Segment, 0, len(m.Segments))
+	found := false
+	for _, seg := range m.Segments {
+		if seg.ID == segID {
+			found = true
+			continue
+		}
+		kept = append(kept, seg)
+	}
+	if !found {
+		return m, false, nil
+	}
+	m.Segments = kept
+	m.Status = "edited"
+	if err := WriteManifest(filterPath, m); err != nil {
+		return nil, false, err
+	}
+	return m, true, nil
+}
+
+// RecheckSegment asks ai-worker to re-verify a single flagged segment using higher-density sampling.
+// If the AI concludes the segment is a false positive, it is automatically removed from the manifest.
+func (r *JobRunner) RecheckSegment(ctx context.Context, filePath, filterPath, segID string) (*RecheckResult, error) {
+	m, err := ReadManifest(filterPath)
+	if err != nil {
+		return nil, err
+	}
+	var target *Segment
+	for i := range m.Segments {
+		if m.Segments[i].ID == segID {
+			target = &m.Segments[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, fmt.Errorf("segment %s not found", segID)
+	}
+
+	var aiMode string
+	_ = r.db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = 'ai_mode'`).Scan(&aiMode)
+	workerURL := r.aiWorkerURL()
+	if strings.TrimSpace(aiMode) == "none" || workerURL == "" {
+		return &RecheckResult{
+			AIUsed:      false,
+			Confirmed:   true,
+			Removed:     false,
+			Explanation: "Local AI worker is not active (No-AI mode). You can dismiss this segment manually if you know it is safe.",
+			Manifest:    m,
+		}, nil
+	}
+
+	ollamaURL, ollamaModel, _ := r.ollamaOverrides()
+	payload := map[string]any{
+		"video_path":   filePath,
+		"start_sec":    float64(target.StartMS) / 1000.0,
+		"end_sec":      float64(target.EndMS) / 1000.0,
+		"category":     target.Category,
+		"subcategory":  target.Subcategory,
+		"note":         target.Note,
+		"ollama_url":   ollamaURL,
+		"ollama_model": ollamaModel,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, workerURL+"/recheck", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: 120 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("ai-worker unavailable: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, fmt.Errorf("ai-worker returned %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var workerRes struct {
+		AIUsed      bool   `json:"ai_used"`
+		Confirmed   bool   `json:"confirmed"`
+		Explanation string `json:"explanation"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&workerRes); err != nil {
+		return nil, err
+	}
+
+	res := &RecheckResult{
+		AIUsed:      workerRes.AIUsed,
+		Confirmed:   workerRes.Confirmed,
+		Removed:     false,
+		Explanation: workerRes.Explanation,
+		Manifest:    m,
+	}
+	if workerRes.AIUsed && !workerRes.Confirmed {
+		updated, removed, err := RemoveSegment(filterPath, segID)
+		if err != nil {
+			return nil, err
+		}
+		res.Removed = removed
+		res.Manifest = updated
+	}
+	return res, nil
+}
+

@@ -2,12 +2,20 @@ import os
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from .analyzer import analyze_video, get_model_status, list_ollama_models
+from .analyzer import (
+    analyze_video,
+    cancel_job,
+    get_job_progress,
+    get_model_status,
+    list_ollama_models,
+    recheck_segment,
+)
 
 app = FastAPI(title="ChaturaDarshan Local AI Worker", version="1.0.0")
 
 
 class AnalyzeRequest(BaseModel):
+    job_id: str = ""
     video_path: str
     output_path: str = ""
     title: str = ""
@@ -17,6 +25,17 @@ class AnalyzeRequest(BaseModel):
     ollama_url: str = ""
     ollama_model: str = ""
     sample_interval_sec: int = 0
+
+
+class RecheckRequest(BaseModel):
+    video_path: str
+    start_sec: float
+    end_sec: float
+    category: str
+    subcategory: str = ""
+    note: str = ""
+    ollama_url: str = ""
+    ollama_model: str = ""
 
 
 @app.get("/health")
@@ -35,6 +54,17 @@ def health(
     }
 
 
+@app.get("/progress/{job_id}")
+def progress(job_id: str):
+    return {"job_id": job_id, "progress_pct": get_job_progress(job_id)}
+
+
+@app.post("/cancel/{job_id}")
+def cancel(job_id: str):
+    cancel_job(job_id)
+    return {"job_id": job_id, "status": "canceling"}
+
+
 @app.post("/analyze")
 def analyze(req: AnalyzeRequest):
     if not os.path.isfile(req.video_path):
@@ -48,4 +78,21 @@ def analyze(req: AnalyzeRequest):
         ollama_url=req.ollama_url,
         ollama_model=req.ollama_model,
         sample_interval_sec=req.sample_interval_sec,
+        job_id=req.job_id,
+    )
+
+
+@app.post("/recheck")
+def recheck(req: RecheckRequest):
+    if not os.path.isfile(req.video_path):
+        raise HTTPException(status_code=404, detail=f"video not found: {req.video_path}")
+    return recheck_segment(
+        video_path=req.video_path,
+        start_sec=req.start_sec,
+        end_sec=req.end_sec,
+        category=req.category,
+        subcategory=req.subcategory,
+        note=req.note,
+        ollama_url=req.ollama_url,
+        ollama_model=req.ollama_model,
     )

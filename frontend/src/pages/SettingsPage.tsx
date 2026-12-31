@@ -1,8 +1,21 @@
 import { FormEvent, useEffect, useState } from 'react';
-import { FolderPlus, Trash2, RefreshCw, KeyRound, Users, HardDrive, Server, Shield, Sparkles } from 'lucide-react';
+import {
+  FolderPlus,
+  Trash2,
+  RefreshCw,
+  KeyRound,
+  Users,
+  HardDrive,
+  Server,
+  Shield,
+  Sparkles,
+  ChevronDown,
+  ChevronRight,
+} from 'lucide-react';
 import { api, AuthUser, FilterAction, Library } from '../lib/api';
 import { CategoryFilterEditor } from '../components/CategoryFilterEditor';
 import { useAuthStore } from '../store/auth';
+import { useToastStore } from '../store/toast';
 
 export function SettingsPage() {
   const { user, refresh } = useAuthStore();
@@ -41,8 +54,10 @@ export function SettingsPage() {
   const [newUserPin, setNewUserPin] = useState('');
   const [newRole, setNewRole] = useState<'user' | 'admin'>('user');
 
+  const [showFilters, setShowFilters] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const showToast = useToastStore((s) => s.show);
 
   const loadAll = async () => {
     try {
@@ -74,7 +89,9 @@ export function SettingsPage() {
         setUsers(u.users);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load settings');
+      const msg = err instanceof Error ? err.message : 'Failed to load settings';
+      setError(msg);
+      showToast(msg, 'error');
     }
   };
 
@@ -85,6 +102,7 @@ export function SettingsPage() {
   const flash = (msg: string) => {
     setError('');
     setMessage(msg);
+    showToast(msg, 'success');
     setTimeout(() => setMessage(''), 3500);
   };
 
@@ -257,40 +275,54 @@ export function SettingsPage() {
         </section>
       )}
 
-      {/* Personal Scene Filter Rules */}
+      {/* Personal Scene Filter Rules (Collapsed by default to keep Settings compact) */}
       <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60 space-y-4">
-        <div className="flex items-center justify-between">
-          <h2 className="flex items-center gap-2 text-sm font-semibold">
-            <Shield className="h-4 w-4 text-indigo-400" />
-            My Scene Filter Preferences
-          </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <button
-            onClick={() => void onSaveFilterRules()}
-            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+            type="button"
+            onClick={() => setShowFilters((v) => !v)}
+            className="flex items-center gap-2 text-left text-sm font-semibold hover:text-indigo-400"
           >
-            Save Filters
+            {showFilters ? <ChevronDown className="h-4 w-4 text-indigo-400" /> : <ChevronRight className="h-4 w-4 text-indigo-400" />}
+            <Shield className="h-4 w-4 text-indigo-400" />
+            <span>My Scene Filter Preferences</span>
+            <span className="text-xs font-normal text-zinc-500">
+              ({showFilters ? 'Click to hide' : 'Click to customize'})
+            </span>
           </button>
+          {showFilters && (
+            <button
+              onClick={() => void onSaveFilterRules()}
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+            >
+              Save Filters
+            </button>
+          )}
         </div>
-        {aiMode === 'none' && (
-          <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-200">
-            Running in <strong>No AI (Transcript Only)</strong> mode. Only subtitle/text-based categories are auto-enabled; visual categories are disabled to avoid false promises (manual Timestamp Editor still works for all categories).
-          </p>
+        {showFilters && (
+          <>
+            {aiMode === 'none' && (
+              <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-200">
+                Running in <strong>No AI (Transcript Only)</strong> mode. Only subtitle/text-based categories are auto-enabled; visual categories are disabled to avoid false promises (manual Timestamp Editor still works for all categories).
+              </p>
+            )}
+            <CategoryFilterEditor
+              rules={rules}
+              availableCats={availableCats}
+              onChange={(key, action) => {
+                setRules((prev) => {
+                  const next = { ...prev };
+                  if (action === null) {
+                    delete next[key];
+                  } else {
+                    next[key] = action;
+                  }
+                  return next;
+                });
+              }}
+            />
+          </>
         )}
-        <CategoryFilterEditor
-          rules={rules}
-          availableCats={availableCats}
-          onChange={(key, action) => {
-            setRules((prev) => {
-              const next = { ...prev };
-              if (action === null) {
-                delete next[key];
-              } else {
-                next[key] = action;
-              }
-              return next;
-            });
-          }}
-        />
       </section>
 
       {/* Quick Relogin PIN */}

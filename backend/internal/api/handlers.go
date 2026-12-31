@@ -108,6 +108,7 @@ func (s *Server) Router() http.Handler {
 			priv.Use(s.requireAuth)
 
 			priv.Post("/auth/pin", s.handleSetPIN)
+			priv.Post("/auth/verify-pin", s.requireAdmin(s.handleVerifyAdminPIN))
 			priv.Put("/auth/theme", s.handleSetTheme)
 
 			priv.Get("/settings", s.handleGetSettings)
@@ -134,6 +135,8 @@ func (s *Server) Router() http.Handler {
 			priv.Get("/filters/media/{fileId}", s.handleGetManifest)
 			priv.Put("/filters/media/{fileId}", s.handleSaveManifest)
 			priv.Post("/filters/media/{fileId}/generate", s.handleGenerateManifest)
+			priv.Post("/filters/media/{fileId}/segments/{segId}/recheck", s.requireAdmin(s.handleRecheckSegment))
+			priv.Delete("/filters/media/{fileId}/segments/{segId}", s.requireAdmin(s.handleDeleteSegment))
 			priv.Get("/filters/media/{fileId}/export", s.handleExportManifest)
 			priv.Post("/filters/media/{fileId}/import", s.handleImportManifest)
 
@@ -142,6 +145,8 @@ func (s *Server) Router() http.Handler {
 			priv.Delete("/wordlists/{id}", s.requireAdmin(s.handleDeleteWordlist))
 
 			priv.Get("/jobs", s.handleListJobs)
+			priv.Post("/jobs/{id}/cancel", s.requireAdmin(s.handleCancelJob))
+			priv.Post("/jobs/{id}/restart", s.requireAdmin(s.handleRestartJob))
 			priv.Get("/ai/status", s.handleAIStatus)
 
 			// Torrents
@@ -572,6 +577,37 @@ func (s *Server) handleSetPIN(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"has_pin": true})
+}
+
+func (s *Server) handleVerifyAdminPIN(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var req struct {
+		PIN      string `json:"pin"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	var pwHash string
+	var pinHash sql.NullString
+	if err := s.db.QueryRowContext(r.Context(), `SELECT password_hash, pin_hash FROM users WHERE id = ?`, u.ID).Scan(&pwHash, &pinHash); err != nil {
+		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if pinHash.Valid && pinHash.String != "" {
+		if req.PIN == "" || !auth.VerifySecret(req.PIN, pinHash.String) {
+			writeErr(w, http.StatusUnauthorized, "invalid PIN")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"verified": true})
+		return
+	}
+	if req.Password == "" || !auth.VerifySecret(req.Password, pwHash) {
+		writeErr(w, http.StatusUnauthorized, "invalid password")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"verified": true})
 }
 
 func (s *Server) handleSetTheme(w http.ResponseWriter, r *http.Request) {
@@ -1225,6 +1261,50 @@ func (s *Server) handleGenerateManifest(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusAccepted, map[string]string{"job_id": jobID, "status": "queued"})
 }
 
+func (s *Server) handleRecheckSegment(w http.ResponseWriter, r *http.Request) {
+	fileID := chi.URLParam(r, "fileId")
+	segID := chi.URLParam(r, "segId")
+	var filePath, filterPath string
+	if err := s.db.QueryRowContext(r.Context(), `SELECT file_path, filter_json_path FROM media_files WHERE id = ?`, fileID).Scan(&filePath, &filterPath); err != nil {
+		writeErr(w, http.StatusNotFound, "media file not found")
+		return
+	}
+	res, err := s.jobs.RecheckSegment(r.Context(), filePath, filterPath, segID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if res.Removed {
+		_, _ = s.db.ExecContext(r.Context(),
+			`UPDATE media_files SET filter_status = 'present', filter_updated_at = ? WHERE id = ?`,
+			time.Now().UTC().Format(time.RFC3339), fileID,
+		)
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDeleteSegment(w http.ResponseWriter, r *http.Request) {
+	fileID := chi.URLParam(r, "fileId")
+	segID := chi.URLParam(r, "segId")
+	var filterPath string
+	if err := s.db.QueryRowContext(r.Context(), `SELECT filter_json_path FROM media_files WHERE id = ?`, fileID).Scan(&filterPath); err != nil {
+		writeErr(w, http.StatusNotFound, "media file not found")
+		return
+	}
+	m, removed, err := filter.RemoveSegment(filterPath, segID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if removed {
+		_, _ = s.db.ExecContext(r.Context(),
+			`UPDATE media_files SET filter_status = 'present', filter_updated_at = ? WHERE id = ?`,
+			time.Now().UTC().Format(time.RFC3339), fileID,
+		)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"removed": removed, "manifest": m})
+}
+
 func (s *Server) handleExportManifest(w http.ResponseWriter, r *http.Request) {
 	fileID := chi.URLParam(r, "fileId")
 	var filterPath string
@@ -1335,6 +1415,25 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
+}
+
+func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if err := s.jobs.CancelJob(id); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "canceled"})
+}
+
+func (s *Server) handleRestartJob(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	newID, err := s.jobs.RestartJob(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"job_id": newID, "status": "queued"})
 }
 
 // --- Torrent Endpoints & Live SSE ---

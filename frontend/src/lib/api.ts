@@ -220,6 +220,8 @@ export const api = {
   forgetDevice: () => request<{ status: string }>('/api/auth/forget-device', { method: 'POST' }),
   setPIN: (pin: string) =>
     request<{ has_pin: boolean }>('/api/auth/pin', { method: 'POST', body: JSON.stringify({ pin }) }),
+  verifyAdminPIN: (payload: { pin?: string; password?: string }) =>
+    request<{ verified: boolean }>('/api/auth/verify-pin', { method: 'POST', body: JSON.stringify(payload) }),
   setTheme: (theme: 'dark' | 'light') =>
     request<{ theme: 'dark' | 'light' }>('/api/auth/theme', { method: 'PUT', body: JSON.stringify({ theme }) }),
 
@@ -290,12 +292,26 @@ export const api = {
     }),
   generateManifest: (fileId: string) =>
     request<{ job_id: string; status: string }>(`/api/filters/media/${fileId}/generate`, { method: 'POST' }),
+  recheckSegment: (fileId: string, segId: string) =>
+    request<{
+      ai_used: boolean;
+      confirmed: boolean;
+      removed: boolean;
+      explanation: string;
+      manifest?: FilterManifest;
+    }>(`/api/filters/media/${fileId}/segments/${segId}/recheck`, { method: 'POST' }),
+  deleteSegment: (fileId: string, segId: string) =>
+    request<{ removed: boolean; manifest?: FilterManifest }>(`/api/filters/media/${fileId}/segments/${segId}`, {
+      method: 'DELETE',
+    }),
 
   listWordlists: () => request<{ terms: { id: string; term: string; category: string; enabled: boolean }[] }>('/api/wordlists'),
   addWordlist: (term: string, category = 'profanity_blasphemy') =>
     request<{ id: string; term: string }>('/api/wordlists', { method: 'POST', body: JSON.stringify({ term, category }) }),
   deleteWordlist: (id: string) => request<{ status: string }>(`/api/wordlists/${id}`, { method: 'DELETE' }),
   listJobs: () => request<{ jobs: JobRow[] }>('/api/jobs'),
+  cancelJob: (id: string) => request<{ status: string }>(`/api/jobs/${id}/cancel`, { method: 'POST' }),
+  restartJob: (id: string) => request<{ job_id: string; status: string }>(`/api/jobs/${id}/restart`, { method: 'POST' }),
   aiStatus: () =>
     request<{
       ai_mode: 'high' | 'low' | 'none';
@@ -360,6 +376,12 @@ export function formatTimestamp(ms: number): string {
   const s = totalSec % 60;
   if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+export function formatEndsAt(remainingMs: number): string {
+  if (!remainingMs || remainingMs <= 0) return '';
+  const end = new Date(Date.now() + remainingMs);
+  return end.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
 export function formatBytes(bytes: number): string {

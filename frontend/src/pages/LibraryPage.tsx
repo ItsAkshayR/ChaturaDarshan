@@ -143,7 +143,7 @@ export function LibraryPage() {
               return (
                 <Link
                   key={`cw-${item.id}`}
-                  to={`/play/${item.id}`}
+                  to={`/media/${item.id}`}
                   className="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm transition hover:border-indigo-500/60 dark:border-zinc-800 dark:bg-zinc-900/70"
                 >
                   <div className="p-3.5 flex items-center justify-between gap-2">
@@ -192,7 +192,7 @@ export function LibraryPage() {
           {items.map((item) => (
             <Link
               key={item.id}
-              to={`/play/${item.id}`}
+              to={`/media/${item.id}`}
               className="group overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm transition hover:border-indigo-500/60 dark:border-zinc-800 dark:bg-zinc-900/70"
             >
               {item.poster_url && (

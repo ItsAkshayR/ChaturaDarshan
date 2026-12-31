@@ -1,0 +1,546 @@
+import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import {
+  ArrowLeft,
+  Play,
+  RotateCcw,
+  Sparkles,
+  CheckCircle2,
+  AlertTriangle,
+  Clock,
+  Film,
+  ListFilter,
+  Star,
+  Eye,
+  Flag,
+  Lock,
+  Trash2,
+  ChevronDown,
+  ChevronRight,
+  X,
+} from 'lucide-react';
+import {
+  ACTION_LABELS,
+  api,
+  FilterAction,
+  FilterManifest,
+  FilterSegment,
+  formatBytes,
+  formatDuration,
+  formatEndsAt,
+  formatTimestamp,
+  getCategoryLabel,
+  getSubcategoryLabel,
+  MediaItem,
+} from '../lib/api';
+import { useAuthStore } from '../store/auth';
+import { useToastStore } from '../store/toast';
+
+function resolveAction(rules: Record<string, FilterAction>, category: string, subcategory?: string): FilterAction {
+  if (subcategory && rules[`${category}.${subcategory}`] !== undefined) {
+    return rules[`${category}.${subcategory}`];
+  }
+  return rules[category] || 'allow';
+}
+
+export function MediaDetailPage() {
+  const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
+  const user = useAuthStore((s) => s.user);
+  const addToast = useToastStore((s) => s.show);
+  const isAdmin = user?.role === 'admin';
+
+  const [item, setItem] = useState<MediaItem | null>(null);
+  const [manifest, setManifest] = useState<FilterManifest | null>(null);
+  const [manifestStatus, setManifestStatus] = useState<'present' | 'missing'>('missing');
+  const [rules, setRules] = useState<Record<string, FilterAction>>({});
+  const [loading, setLoading] = useState(true);
+  const [generating, setGenerating] = useState(false);
+  const [matching, setMatching] = useState(false);
+  const [error, setError] = useState('');
+  const [nowTick, setNowTick] = useState(Date.now());
+  const [showScenes, setShowScenes] = useState(false);
+
+  // Admin PIN modal for unfiltered scene preview
+  const [pendingPreviewSeg, setPendingPreviewSeg] = useState<FilterSegment | null>(null);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
+  const [verifyingPin, setVerifyingPin] = useState(false);
+
+  // False-positive recheck state
+  const [recheckingSegId, setRecheckingSegId] = useState<string | null>(null);
+  const [dismissableSegIds, setDismissableSegIds] = useState<Record<string, boolean>>({});
+
+  const load = async () => {
+    if (!id) return;
+    setLoading(true);
+    setError('');
+    try {
+      const [{ item: mediaItem }, prefs] = await Promise.all([api.getMedia(id), api.getFilterPrefs()]);
+      setItem(mediaItem);
+      setRules(prefs.rules || {});
+      const mf = await api.getManifest(mediaItem.file_id);
+      setManifest(mf.manifest);
+      setManifestStatus(mf.status);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load media details');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, [id]);
+
+  // Keep "Ends at" clock fresh every 30s
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 30000);
+    return () => clearInterval(t);
+  }, []);
+
+  const categorySummary = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const seg of manifest?.segments || []) {
+      map[seg.category] = (map[seg.category] || 0) + 1;
+    }
+    return Object.entries(map);
+  }, [manifest]);
+
+  const onGenerate = async () => {
+    if (!item) return;
+    setGenerating(true);
+    try {
+      await api.generateManifest(item.file_id);
+      setTimeout(() => {
+        void load().finally(() => setGenerating(false));
+      }, 1800);
+    } catch {
+      setGenerating(false);
+    }
+  };
+
+  const onMatchTMDB = async () => {
+    if (!item) return;
+    setMatching(true);
+    try {
+      await api.tmdbMatch(item.id);
+      await load();
+    } finally {
+      setMatching(false);
+    }
+  };
+
+  const onConfirmPreviewPin = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!item || !pendingPreviewSeg) return;
+    setPinError('');
+    setVerifyingPin(true);
+    try {
+      await api.verifyAdminPIN(user?.has_pin ? { pin: pinInput } : { password: pinInput });
+      const startSec = Math.max(0, Math.floor(pendingPreviewSeg.start_ms / 1000) - 3);
+      const segId = pendingPreviewSeg.id;
+      setPendingPreviewSeg(null);
+      setPinInput('');
+      navigate(`/play/${item.id}?t=${startSec}&preview=${encodeURIComponent(segId)}`);
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : 'Verification failed');
+    } finally {
+      setVerifyingPin(false);
+    }
+  };
+
+  const onRecheckSegment = async (seg: FilterSegment) => {
+    if (!item) return;
+    setRecheckingSegId(seg.id);
+    try {
+      const res = await api.recheckSegment(item.file_id, seg.id);
+      if (res.manifest) setManifest(res.manifest);
+      if (res.removed) {
+        addToast(res.explanation || 'AI confirmed false positive and removed segment.', 'success');
+      } else {
+        setDismissableSegIds((prev) => ({ ...prev, [seg.id]: true }));
+        addToast(res.explanation || 'AI confirmed this scene. You can still dismiss it manually.', 'info');
+      }
+    } catch (err) {
+      setDismissableSegIds((prev) => ({ ...prev, [seg.id]: true }));
+      addToast(err instanceof Error ? err.message : 'AI re-check failed', 'error');
+    } finally {
+      setRecheckingSegId(null);
+    }
+  };
+
+  const onDismissSegment = async (seg: FilterSegment) => {
+    if (!item) return;
+    try {
+      const res = await api.deleteSegment(item.file_id, seg.id);
+      if (res.manifest) setManifest(res.manifest);
+      addToast('Segment dismissed from filter manifest.', 'success');
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : 'Failed to dismiss segment', 'error');
+    }
+  };
+
+  if (loading) {
+    return <div className="py-20 text-center text-sm text-zinc-500">Loading details…</div>;
+  }
+
+  if (error || !item) {
+    return (
+      <div className="space-y-4">
+        <Link to="/" className="inline-flex items-center gap-1.5 text-xs text-indigo-400 hover:underline">
+          <ArrowLeft className="h-3.5 w-3.5" /> Back to Library
+        </Link>
+        <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-4 text-sm text-red-400">
+          {error || 'Media item not found'}
+        </div>
+      </div>
+    );
+  }
+
+  const hasResume = item.position_ms > 5000 && !item.completed;
+  const remainingMs = Math.max(0, item.runtime_ms - (hasResume ? item.position_ms : 0));
+  const endsAt = remainingMs > 0 ? formatEndsAt(remainingMs + (nowTick - nowTick)) : '';
+
+  return (
+    <div className="space-y-8">
+      <div>
+        <Link
+          to="/"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-zinc-100 px-3 py-1.5 text-xs font-medium hover:bg-zinc-200 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          Back to Library
+        </Link>
+      </div>
+
+      {/* Jellyfin-Style Hero Section */}
+      <section className="relative overflow-hidden rounded-2xl border border-zinc-200 bg-gradient-to-br from-zinc-100 via-white to-indigo-50/40 p-6 shadow-lg dark:border-zinc-800 dark:from-zinc-900 dark:via-zinc-950 dark:to-indigo-950/30 sm:p-8">
+        <div className="flex flex-col gap-6 md:flex-row">
+          {/* Poster Card */}
+          <div className="w-40 shrink-0 self-center md:self-start overflow-hidden rounded-xl border border-zinc-300 bg-zinc-200 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 aspect-[2/3] flex items-center justify-center">
+            {item.poster_url ? (
+              <img src={item.poster_url} alt={item.title} className="h-full w-full object-cover" />
+            ) : (
+              <Film className="h-12 w-12 text-zinc-500" />
+            )}
+          </div>
+
+          {/* Info & Actions */}
+          <div className="flex-1 space-y-4">
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded bg-indigo-600/15 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-indigo-500 dark:text-indigo-300">
+                  {item.type === 'episode' ? 'TV Show' : 'Movie'}
+                </span>
+                {item.year > 0 && <span className="text-sm text-zinc-500">{item.year}</span>}
+                {item.rating ? (
+                  <span className="inline-flex items-center gap-1 text-sm text-amber-500">
+                    <Star className="h-3.5 w-3.5 fill-current" />
+                    {item.rating.toFixed(1)}
+                  </span>
+                ) : null}
+              </div>
+
+              <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">{item.title}</h1>
+
+              <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
+                <span className="inline-flex items-center gap-1 font-medium text-zinc-700 dark:text-zinc-200">
+                  <Clock className="h-3.5 w-3.5 text-indigo-400" />
+                  {formatDuration(item.runtime_ms)}
+                </span>
+                {endsAt && (
+                  <span className="rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-indigo-600 dark:text-indigo-300 font-medium">
+                    Ends at {endsAt}
+                  </span>
+                )}
+                <span>•</span>
+                <span>{formatBytes(item.size_bytes)}</span>
+                {item.height > 0 && (
+                  <>
+                    <span>•</span>
+                    <span>{item.height}p</span>
+                  </>
+                )}
+                {item.video_codec && (
+                  <>
+                    <span>•</span>
+                    <span className="uppercase">{item.video_codec}</span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {item.overview ? (
+              <p className="max-w-3xl text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">{item.overview}</p>
+            ) : (
+              <p className="text-xs italic text-zinc-500">
+                No overview yet. Fetch metadata from TMDB or start watching directly.
+              </p>
+            )}
+
+            {/* Action Buttons */}
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                onClick={() => navigate(`/play/${item.id}`)}
+                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-md transition hover:bg-indigo-500"
+              >
+                <Play className="h-4 w-4 fill-current" />
+                {hasResume ? `Resume (${formatTimestamp(item.position_ms)})` : 'Play'}
+              </button>
+
+              {hasResume && (
+                <button
+                  onClick={async () => {
+                    await api.saveProgress(item.id, 0, false);
+                    navigate(`/play/${item.id}`);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-4 py-3 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Start Over
+                </button>
+              )}
+
+              <button
+                onClick={() => void onGenerate()}
+                disabled={generating}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-4 py-3 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+                {generating
+                  ? 'Analyzing…'
+                  : manifestStatus === 'present'
+                  ? 'Re-run AI Filter Scan'
+                  : 'Generate .filter.json'}
+              </button>
+
+              {!item.poster_url && (
+                <button
+                  onClick={() => void onMatchTMDB()}
+                  disabled={matching}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-4 py-3 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+                >
+                  {matching ? 'Matching TMDB…' : 'Fetch TMDB Info'}
+                </button>
+              )}
+            </div>
+
+            {/* Filter Parity Status */}
+            <div className="pt-1 text-xs">
+              {manifestStatus === 'present' ? (
+                <span className="inline-flex items-center gap-1.5 text-emerald-500">
+                  <CheckCircle2 className="h-4 w-4" />
+                  Filter manifest ready ({manifest?.segments.length ?? 0} flagged scene(s))
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-amber-500">
+                  <AlertTriangle className="h-4 w-4" />
+                  .filter.json missing — generate before watching to apply scene filters
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Scene Breakdown Preview (collapsed by default) */}
+      <section className="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900/60 space-y-4">
+        <button
+          type="button"
+          onClick={() => setShowScenes((v) => !v)}
+          className="flex w-full items-center justify-between text-left"
+        >
+          <span className="flex items-center gap-2 text-sm font-semibold">
+            {showScenes ? (
+              <ChevronDown className="h-4 w-4 text-indigo-400" />
+            ) : (
+              <ChevronRight className="h-4 w-4 text-indigo-400" />
+            )}
+            <ListFilter className="h-4 w-4 text-indigo-400" />
+            Detected Scene Breakdown
+          </span>
+          <span className="text-xs text-zinc-500">
+            {manifest?.segments.length ?? 0} total segment(s) · {showScenes ? 'Hide' : 'Show'}
+          </span>
+        </button>
+
+        {showScenes && (
+          <>
+            {categorySummary.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {categorySummary.map(([catId, count]) => (
+                  <span
+                    key={catId}
+                    className="rounded-full border border-zinc-300 bg-zinc-100 px-3 py-1 text-xs font-medium dark:border-zinc-700 dark:bg-zinc-950"
+                  >
+                    {getCategoryLabel(catId)} ({count})
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="max-h-72 overflow-y-auto divide-y divide-zinc-200 rounded-lg border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+              {!manifest?.segments?.length ? (
+                <div className="p-4 text-xs text-zinc-500">
+                  {manifestStatus === 'present'
+                    ? 'No flagged scenes detected — clean playback!'
+                    : 'No .filter.json manifest yet. Click "Generate .filter.json" above.'}
+                </div>
+              ) : (
+                manifest.segments.map((seg) => {
+                  const act = resolveAction(rules, seg.category, seg.subcategory);
+                  const sub = getSubcategoryLabel(seg.category, seg.subcategory);
+                  const preRollSec = Math.max(0, Math.floor(seg.start_ms / 1000) - 5);
+                  const isRechecking = recheckingSegId === seg.id;
+                  const canDismiss = dismissableSegIds[seg.id];
+                  return (
+                    <div
+                      key={seg.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-indigo-400">
+                          {formatTimestamp(seg.start_ms)} – {formatTimestamp(seg.end_ms)}
+                        </span>
+                        <span className="font-semibold">{getCategoryLabel(seg.category)}</span>
+                        {sub && (
+                          <span className="rounded bg-zinc-200 px-2 py-0.5 text-[11px] dark:bg-zinc-800">
+                            {sub}
+                          </span>
+                        )}
+                        <span className="rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-[10px] font-medium text-indigo-400">
+                          {ACTION_LABELS[act]}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/play/${item.id}?t=${preRollSec}`)}
+                          title="Play from 5s before this scene with your filters active"
+                          className="inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-1 text-[11px] font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                        >
+                          <Play className="h-3 w-3" />
+                          Play from here
+                        </button>
+
+                        {isAdmin && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPinInput('');
+                                setPinError('');
+                                setPendingPreviewSeg(seg);
+                              }}
+                              title="Admin PIN required: inspect this scene unfiltered, then continue filtered playback"
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-400 hover:bg-amber-500/20"
+                            >
+                              <Lock className="h-3 w-3" />
+                              <Eye className="h-3 w-3" />
+                              Preview Unfiltered
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isRechecking}
+                              onClick={() => void onRecheckSegment(seg)}
+                              title="Ask AI to re-verify this segment for false positives"
+                              className="inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-1 text-[11px] font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                            >
+                              <Flag className="h-3 w-3" />
+                              {isRechecking ? 'Checking…' : 'Report False Positive'}
+                            </button>
+
+                            {canDismiss && (
+                              <button
+                                type="button"
+                                onClick={() => void onDismissSegment(seg)}
+                                title="Manually remove this segment from .filter.json"
+                                className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] font-medium text-red-400 hover:bg-red-500/20"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                Dismiss
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </>
+        )}
+      </section>
+
+      {/* Admin PIN Verification Modal for Unfiltered Scene Preview */}
+      {pendingPreviewSeg && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900 p-6 text-white shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Lock className="h-5 w-5 text-amber-400" />
+                <div>
+                  <h3 className="text-sm font-semibold">Admin PIN Required</h3>
+                  <p className="text-xs text-zinc-400">
+                    Verify to preview {getCategoryLabel(pendingPreviewSeg.category)} (
+                    {formatTimestamp(pendingPreviewSeg.start_ms)} – {formatTimestamp(pendingPreviewSeg.end_ms)})
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingPreviewSeg(null)}
+                className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={onConfirmPreviewPin} className="space-y-3">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-zinc-300">
+                  {user?.has_pin ? 'Enter your Admin PIN' : 'Enter your Admin Password (no PIN set)'}
+                </label>
+                <input
+                  type="password"
+                  autoFocus
+                  required
+                  inputMode={user?.has_pin ? 'numeric' : 'text'}
+                  value={pinInput}
+                  onChange={(e) => setPinInput(e.target.value)}
+                  placeholder={user?.has_pin ? '4–6 digit PIN' : 'Admin password'}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              {pinError && (
+                <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                  {pinError}
+                </p>
+              )}
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPendingPreviewSeg(null)}
+                  className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={verifyingPin}
+                  className="rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  {verifyingPin ? 'Verifying…' : 'Unlock & Preview'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

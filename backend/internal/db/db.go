@@ -155,7 +155,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 	id TEXT PRIMARY KEY,
 	type TEXT NOT NULL,
 	media_file_id TEXT REFERENCES media_files(id) ON DELETE SET NULL,
-	status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'completed', 'failed')) DEFAULT 'queued',
+	status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'completed', 'failed', 'canceled')) DEFAULT 'queued',
 	progress_pct INTEGER NOT NULL DEFAULT 0,
 	error_msg TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -217,6 +217,30 @@ INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ai_sample_interval_sec'
 				SELECT user_id, category, action, updated_at FROM user_filter_rules;
 				DROP TABLE user_filter_rules;
 				ALTER TABLE user_filter_rules_new RENAME TO user_filter_rules;
+				PRAGMA foreign_keys=ON;
+			`)
+		}
+	}
+
+	var jobsSQL string
+	if err := conn.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='jobs'`).Scan(&jobsSQL); err == nil {
+		if jobsSQL != "" && !strings.Contains(jobsSQL, "'canceled'") {
+			_, _ = conn.Exec(`
+				PRAGMA foreign_keys=OFF;
+				CREATE TABLE jobs_new (
+					id TEXT PRIMARY KEY,
+					type TEXT NOT NULL,
+					media_file_id TEXT REFERENCES media_files(id) ON DELETE SET NULL,
+					status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'completed', 'failed', 'canceled')) DEFAULT 'queued',
+					progress_pct INTEGER NOT NULL DEFAULT 0,
+					error_msg TEXT NOT NULL DEFAULT '',
+					created_at TEXT NOT NULL DEFAULT (datetime('now')),
+					updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+				);
+				INSERT INTO jobs_new (id, type, media_file_id, status, progress_pct, error_msg, created_at, updated_at)
+				SELECT id, type, media_file_id, status, progress_pct, error_msg, created_at, updated_at FROM jobs;
+				DROP TABLE jobs;
+				ALTER TABLE jobs_new RENAME TO jobs;
 				PRAGMA foreign_keys=ON;
 			`)
 		}
