@@ -42,6 +42,7 @@ class AnalyzeRequest(BaseModel):
     external_api_model: str = ""
     prefiltered_segments: list[dict[str, Any]] | None = Field(default_factory=list)
     disabled_filters: list[str] | None = Field(default_factory=list)
+    filter_tuning: dict[str, dict[str, Any]] | None = Field(default_factory=dict)
 
 
 class RecheckRequest(BaseModel):
@@ -113,6 +114,7 @@ def analyze(req: AnalyzeRequest):
         external_api_model=req.external_api_model,
         prefiltered_segments=req.prefiltered_segments or [],
         disabled_filters=req.disabled_filters or [],
+        filter_tuning=req.filter_tuning or {},
     )
 
 

@@ -329,18 +329,76 @@ def _active_categories(disabled: set[str]) -> list[dict[str, Any]]:
     return out
 
 
-def _build_main_prompt(active_cats: list[dict[str, Any]] | None = None) -> str:
+def _effective_threshold(
+    cat_id: str,
+    sub_id: str,
+    default_min_conf: float,
+    filter_tuning: dict[str, dict[str, Any]] | None,
+) -> float:
+    if not filter_tuning:
+        return default_min_conf
+    if sub_id:
+        sub_cfg = filter_tuning.get(f"{cat_id}.{sub_id}")
+        if isinstance(sub_cfg, dict) and sub_cfg.get("threshold") is not None:
+            try:
+                t = float(sub_cfg["threshold"])
+                if 0.25 <= t <= 0.98:
+                    return t
+            except Exception:
+                pass
+    cat_cfg = filter_tuning.get(cat_id)
+    if isinstance(cat_cfg, dict) and cat_cfg.get("threshold") is not None:
+        try:
+            t = float(cat_cfg["threshold"])
+            if 0.25 <= t <= 0.98:
+                return t
+        except Exception:
+            pass
+    return default_min_conf
+
+
+def _custom_prompts_map(filter_tuning: dict[str, dict[str, Any]] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not filter_tuning:
+        return out
+    for key, cfg in filter_tuning.items():
+        if isinstance(cfg, dict):
+            p = str(cfg.get("prompt") or "").strip()
+            if p:
+                out[key] = p
+    return out
+
+
+def _cat_hint(cat_id: str, filter_tuning: dict[str, dict[str, Any]] | None) -> str:
+    if not filter_tuning:
+        return ""
+    cfg = filter_tuning.get(cat_id)
+    if isinstance(cfg, dict):
+        p = str(cfg.get("prompt") or "").strip()
+        if p:
+            return f" [{p}]"
+    return ""
+
+
+def _build_main_prompt(
+    active_cats: list[dict[str, Any]] | None = None,
+    filter_tuning: dict[str, dict[str, Any]] | None = None,
+) -> str:
     cats = active_cats if active_cats is not None else TAXONOMY["categories"]
-    cat_lines = ", ".join(f'{c["id"]} ({c["label"]})' for c in cats)
+    cat_lines = ", ".join(f'{c["id"]} ({c["label"]}{_cat_hint(c["id"], filter_tuning)})' for c in cats)
     return (
         f"Filter check. Categories: {cat_lines}.\n"
         'Reply ONLY JSON: {"category":"none" or id,"confidence":0.0-1.0,"note":"short"}.'
     )
 
 
-def _build_grid_prompt(n_cells: int, active_cats: list[dict[str, Any]] | None = None) -> str:
+def _build_grid_prompt(
+    n_cells: int,
+    active_cats: list[dict[str, Any]] | None = None,
+    filter_tuning: dict[str, dict[str, Any]] | None = None,
+) -> str:
     cats = active_cats if active_cats is not None else TAXONOMY["categories"]
-    cat_lines = ", ".join(f'{c["id"]} ({c["label"]})' for c in cats)
+    cat_lines = ", ".join(f'{c["id"]} ({c["label"]}{_cat_hint(c["id"], filter_tuning)})' for c in cats)
     return (
         f"Inspect the {n_cells} numbered video cells (1..{n_cells}). Categories: {cat_lines}.\n"
         'Reply ONLY JSON: {"hits":[{"cell":1,"category":"id","confidence":0.85,"note":"short"}]}. '
@@ -348,9 +406,16 @@ def _build_grid_prompt(n_cells: int, active_cats: list[dict[str, Any]] | None = 
     )
 
 
-def _build_sub_prompt(cat_id: str, active_cat_map: dict[str, dict[str, Any]] | None = None) -> str:
+def _build_sub_prompt(
+    cat_id: str,
+    active_cat_map: dict[str, dict[str, Any]] | None = None,
+    filter_tuning: dict[str, dict[str, Any]] | None = None,
+) -> str:
     cat = (active_cat_map or CATEGORY_MAP)[cat_id]
-    sub_lines = ", ".join(f'{s["id"]} ({s["label"]})' for s in cat["subcategories"])
+    sub_lines = ", ".join(
+        f'{s["id"]} ({s["label"]}{_cat_hint(cat_id + "." + s["id"], filter_tuning)})'
+        for s in cat["subcategories"]
+    )
     return (
         f'Matched "{cat["label"]}". Pick best sub-category from: {sub_lines}.\n'
         'Reply ONLY JSON: {"subcategory":"id","confidence":0.0-1.0,"note":"short"}.'
@@ -467,97 +532,35 @@ def _extract_candidate_frames(
     return frames, pts_times
 
 
-def _extract_window_frames(
-    video_path: str,
-    tmp_dir: str,
-    prefiltered_segments: list[dict[str, Any]],
-    interval_sec: int,
-    job_id: str = "",
-    extract_concurrency: int = 2,
-) -> tuple[list[Path], list[float]]:
-    """Extracts frames only around pre-flagged ONNX windows (skipping full-video scan)."""
-    raw_windows: list[tuple[float, float]] = []
-    for seg in prefiltered_segments:
-        s_ms = max(0, int(seg.get("start_ms", 0)) - 2000)
-        e_ms = max(s_ms + 1000, int(seg.get("end_ms", s_ms + 2000)) + 2000)
-        raw_windows.append((s_ms / 1000.0, e_ms / 1000.0))
-    if not raw_windows:
-        return [], []
-    raw_windows.sort()
-    merged: list[list[float]] = [[raw_windows[0][0], raw_windows[0][1]]]
-    for s, e in raw_windows[1:]:
-        if s <= merged[-1][1] + 2.0:
-            merged[-1][1] = max(merged[-1][1], e)
-        else:
-            merged.append([s, e])
-
-    set_job_progress(job_id, 24.0, f"Reusing {len(merged)} ONNX window(s) (skipping full scan)...")
-    n_workers = max(1, min(int(extract_concurrency), len(merged), 8))
-
-    def _run_win(idx: int, start_s: float, end_s: float) -> list[tuple[float, Path]]:
-        if is_job_canceled(job_id):
-            return []
-        dur_s = max(1.0, end_s - start_s)
-        prefix = f"win{idx:04d}_"
-        out_pat = os.path.join(tmp_dir, f"{prefix}%05d.jpg")
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}",
-            "-i", video_path,
-            "-vf", f"fps=1/{max(1, interval_sec)},scale=384:-1",
-            "-q:v", "6",
-            out_pat,
-        ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
-        files = sorted(Path(tmp_dir).glob(f"{prefix}*.jpg"))
-        return [(start_s + i * max(1, interval_sec), fp) for i, fp in enumerate(files)]
-
-    all_pairs: list[tuple[float, Path]] = []
-    with ThreadPoolExecutor(max_workers=n_workers) as pool:
-        futs = [pool.submit(_run_win, i, w[0], w[1]) for i, w in enumerate(merged)]
-        done = 0
-        for fut in as_completed(futs):
-            done += 1
-            pct = 24.0 + (done / max(1, len(merged))) * 34.0
-            set_job_progress(job_id, pct, f"Extracting ONNX windows ({done}/{len(merged)})...")
-            try:
-                all_pairs.extend(fut.result())
-            except Exception:
+def _load_sidecar_subtitle_cues(video_path: str) -> list[dict[str, Any]]:
+    """Parses sidecar .srt/.vtt subtitle files into timestamped cue dicts."""
+    vp = Path(video_path)
+    stem = vp.stem
+    parent = vp.parent
+    candidates = [
+        p for p in parent.glob(f"{stem}*")
+        if p.suffix.lower() in (".srt", ".vtt") and p.is_file()
+    ]
+    cues: list[dict[str, Any]] = []
+    for sub in candidates[:2]:
+        try:
+            raw = sub.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for blk in re.split(r"\r?\n\r?\n", raw):
+            m = CUE_RE.search(blk)
+            if not m:
                 continue
-
-    all_pairs.sort(key=lambda pair: (pair[0], str(pair[1])))
-    return [p[1] for p in all_pairs], [p[0] for p in all_pairs]
-
-
-def _build_grid_image_b64(batch_frames: list[Path], grid_size: int) -> str:
-    if grid_size <= 1 or len(batch_frames) <= 1:
-        return base64.b64encode(batch_frames[0].read_bytes()).decode("ascii")
-
-    from PIL import Image, ImageDraw
-
-    imgs = [Image.open(p).convert("RGB") for p in batch_frames]
-    orig_w, orig_h = imgs[0].size
-    w = max(160, min(orig_w, 1536 // max(1, grid_size)))
-    h = max(90, int(orig_h * (w / max(1, orig_w))))
-    cols = grid_size
-    rows = (len(imgs) + cols - 1) // cols
-    canvas = Image.new("RGB", (w * cols, h * rows), (12, 12, 14))
-    draw = ImageDraw.Draw(canvas)
-
-    for idx, im in enumerate(imgs):
-        r, c = divmod(idx, cols)
-        x, y = c * w, r * h
-        if im.size != (w, h):
-            im = im.resize((w, h), Image.Resampling.BILINEAR)
-        canvas.paste(im, (x, y))
-        label = f" {idx + 1} "
-        badge_w = 24 if idx + 1 < 10 else (30 if idx + 1 < 100 else 36)
-        draw.rectangle([x + 3, y + 3, x + 3 + badge_w, y + 20], fill=(0, 0, 0))
-        draw.text((x + 6, y + 6), label, fill=(255, 220, 80))
-
-    buf = BytesIO()
-    canvas.save(buf, format="JPEG", quality=82)
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+            s_ms = _parse_ts_ms(m.group(1), m.group(2), m.group(3), m.group(4))
+            e_ms = _parse_ts_ms(m.group(5), m.group(6), m.group(7), m.group(8))
+            text_lines = [ln.strip() for ln in blk.splitlines()[1:] if not CUE_RE.search(ln)]
+            txt = re.sub(r"<[^>]+>", "", " ".join(text_lines)).strip()
+            if txt:
+                cues.append({"start_ms": s_ms, "end_ms": e_ms, "text": txt})
+        if cues:
+            break
+    cues.sort(key=lambda c: c["start_ms"])
+    return cues
 
 
 def _parse_json_loose(text: str) -> dict[str, Any]:
@@ -577,7 +580,7 @@ def _parse_json_loose(text: str) -> dict[str, Any]:
         return {}
 
 
-def _call_vlm_json(
+def _call_text_llm_json(
     client: httpx.Client,
     provider: str,
     ollama_url: str,
@@ -586,8 +589,7 @@ def _call_vlm_json(
     external_key: str,
     external_model: str,
     prompt: str,
-    img_b64: str,
-    max_tokens: int = 120,
+    max_tokens: int = 240,
 ) -> dict[str, Any]:
     if provider == "external" and external_url:
         base = external_url.rstrip("/")
@@ -600,15 +602,7 @@ def _call_vlm_json(
             headers=headers,
             json={
                 "model": external_model or "gpt-4o-mini",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
-                        ],
-                    }
-                ],
+                "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0,
                 "max_tokens": max_tokens,
                 "response_format": {"type": "json_object"},
@@ -627,7 +621,6 @@ def _call_vlm_json(
         json={
             "model": ollama_model,
             "prompt": prompt,
-            "images": [img_b64],
             "stream": False,
             "format": "json",
             "keep_alive": "2m",
@@ -637,6 +630,153 @@ def _call_vlm_json(
     if resp.status_code != 200:
         return {}
     return _parse_json_loose(resp.json().get("response", "{}"))
+
+
+def scan_subtitles_with_llm(
+    cues: list[dict[str, Any]],
+    provider: str,
+    ollama_url: str,
+    ollama_model: str,
+    external_url: str,
+    external_key: str,
+    external_model: str,
+    disabled_set: set[str],
+    min_confidence: float,
+    tuning_map: dict[str, dict[str, Any]],
+    job_id: str = "",
+) -> list[dict[str, Any]]:
+    """Uses a fast Text-only LLM to detect profanity, slurs, blasphemy, sexual talk, and self-harm dialogue."""
+    if not cues or (not ollama_url and not external_url):
+        return []
+    text_rules = [
+        ("language_religion", "strong_profanity", "Strong swearing/profanity"),
+        ("language_religion", "mild_language", "Mild swear words"),
+        ("language_religion", "sexual_dialogue_innuendo", "Sexually explicit talk/dirty jokes"),
+        ("language_religion", "hate_speech_slurs", "Hate speech or slurs"),
+        ("language_religion", "blasphemy_oaths", "Blasphemy or taking sacred names in vain"),
+        ("language_religion", "religious_mockery", "Mocking religion, deities, or scriptures"),
+        ("language_religion", "verbal_abuse_screaming", "Severe verbal abuse/harassment"),
+        ("self_harm_trauma", "suicide_ideation_dialogue", "Suicidal thoughts or self-harm dialogue"),
+    ]
+    enabled_rules = [r for r in text_rules if _is_filter_enabled(r[0], r[1], disabled_set)]
+    if not enabled_rules:
+        return []
+
+    rule_desc = ", ".join(f"{c}.{s} ({d})" for c, s, d in enabled_rules)
+    valid_pairs = {(c, s) for c, s, _ in enabled_rules}
+    batch_size = 25
+    batches = [cues[i : i + batch_size] for i in range(0, len(cues), batch_size)]
+    out: list[dict[str, Any]] = []
+
+    with httpx.Client(timeout=45.0) as client:
+        for b_idx, batch in enumerate(batches):
+            if is_job_canceled(job_id):
+                break
+            lines = "\n".join(f"[{i}] {c['text']}" for i, c in enumerate(batch))
+            prompt = (
+                f"Check these movie subtitle lines for: {rule_desc}.\n"
+                "Only flag clear matches (ignore normal conversation).\n"
+                'Reply ONLY JSON: {"hits":[{"idx":0,"category":"id","subcategory":"sub_id","confidence":0.85,"note":"short"}]}. '
+                'If none, reply {"hits":[]}.\n\n'
+                f"{lines}"
+            )
+            try:
+                res = _call_text_llm_json(
+                    client, provider, ollama_url, ollama_model,
+                    external_url, external_key, external_model, prompt, max_tokens=260,
+                )
+            except Exception:
+                continue
+            for h in res.get("hits", []) or []:
+                try:
+                    idx = int(h.get("idx", -1))
+                    cat = str(h.get("category", ""))
+                    sub = str(h.get("subcategory", ""))
+                    conf = float(h.get("confidence", 0.0) or 0.0)
+                    if 0 <= idx < len(batch) and (cat, sub) in valid_pairs:
+                        eff_th = _effective_threshold(cat, sub, min_confidence, tuning_map)
+                        if conf >= eff_th:
+                            cue = batch[idx]
+                            out.append({
+                                "id": f"subllm_{uuid.uuid4().hex[:8]}",
+                                "start_ms": max(0, cue["start_ms"] - 150),
+                                "end_ms": cue["end_ms"] + 200,
+                                "category": cat,
+                                "subcategory": sub,
+                                "severity": "high" if conf >= 0.85 else "medium",
+                                "confidence": round(conf, 3),
+                                "source": "subtitle_llm",
+                                "note": str(h.get("note", "Subtitle dialogue match"))[:120],
+                            })
+                except Exception:
+                    continue
+    return out
+
+
+def _verify_onnx_with_subtitle_context(
+    segments: list[dict[str, Any]],
+    cues: list[dict[str, Any]],
+    provider: str,
+    ollama_url: str,
+    ollama_model: str,
+    external_url: str,
+    external_key: str,
+    external_model: str,
+    active_cat_map: dict[str, dict[str, Any]],
+    job_id: str = "",
+) -> list[dict[str, Any]]:
+    """Uses surrounding +/-15s subtitle text with a fast Text LLM to filter false positives on borderline ONNX hits."""
+    if not segments or not cues or (not ollama_url and not external_url):
+        return segments
+
+    verified: list[dict[str, Any]] = []
+    candidates = [i for i, s in enumerate(segments) if float(s.get("confidence", 0.0)) < 0.86]
+    if not candidates:
+        return segments
+
+    set_job_progress(job_id, 95.5, f"Verifying {len(candidates)} scene(s) with subtitle context...")
+    with httpx.Client(timeout=30.0) as client:
+        for idx, seg in enumerate(segments):
+            if is_job_canceled(job_id) or float(seg.get("confidence", 0.0)) >= 0.86:
+                verified.append(seg)
+                continue
+            s_ms = seg["start_ms"] - 15000
+            e_ms = seg["end_ms"] + 15000
+            nearby = [c["text"] for c in cues if c["end_ms"] >= s_ms and c["start_ms"] <= e_ms]
+            if not nearby:
+                # Silent scene (no dialogue): keep ONNX detection as-is
+                verified.append(seg)
+                continue
+            dialogue = " | ".join(nearby[:12])
+            cat = seg["category"]
+            sub = seg.get("subcategory", "")
+            valid_subs = [s["id"] for s in active_cat_map.get(cat, {}).get("subcategories", [])]
+            prompt = (
+                f"Visual AI (ONNX) flagged a video scene as '{cat}'"
+                + (f".{sub}" if sub else "")
+                + f" (confidence {seg['confidence']}).\n"
+                f"Surrounding movie dialogue (+/-15s): {dialogue}\n"
+                "Based on the dialogue context, is this likely a harmless false positive "
+                "(e.g. normal conversation, joke, medical checkup, friendly hug, metaphor) or should it be kept? "
+                + (f"Valid subcategories for {cat}: {', '.join(valid_subs)}. " if valid_subs else "")
+                + 'Reply ONLY JSON: {"keep": true|false, "subcategory": "optional_id", "reason": "short"}.'
+            )
+            try:
+                res = _call_text_llm_json(
+                    client, provider, ollama_url, ollama_model,
+                    external_url, external_key, external_model, prompt, max_tokens=100,
+                )
+                if res.get("keep") is False:
+                    continue
+                cand_sub = str(res.get("subcategory", "")).strip()
+                if cand_sub and cand_sub in valid_subs:
+                    seg["subcategory"] = cand_sub
+                if res.get("reason"):
+                    seg["note"] = f"{seg.get('note', '')} · {str(res['reason'])[:60]}".strip(" ·")
+            except Exception:
+                pass
+            verified.append(seg)
+    return verified
 
 
 def _make_segment(
@@ -671,6 +811,84 @@ def _make_segment(
     }
 
 
+def _refine_onnx_boundaries(
+    video_path: str,
+    segments: list[dict[str, Any]],
+    interval_sec: int,
+    min_confidence: float,
+    tuning_map: dict[str, dict[str, Any]],
+    disabled_set: set[str],
+    custom_prompts: dict[str, str],
+    job_id: str,
+) -> list[dict[str, Any]]:
+    """Probes 0.5s-spaced frames at each ONNX segment's start/end edges for sub-second boundary accuracy."""
+    if not segments or is_job_canceled(job_id):
+        return segments
+    probe_win_s = max(2.0, float(interval_sec) + 1.0)
+    with tempfile.TemporaryDirectory(prefix="cd-onnx-edge-") as edge_tmp:
+        total_segs = len(segments)
+        for s_idx, seg in enumerate(segments):
+            if is_job_canceled(job_id):
+                break
+            cat = seg["category"]
+            sub = seg.get("subcategory", "")
+            eff_thresh = _effective_threshold(cat, sub, min_confidence, tuning_map)
+            probe_thresh = max(0.46, eff_thresh - 0.14)
+
+            orig_start_s = seg["start_ms"] / 1000.0
+            orig_end_s = seg["end_ms"] / 1000.0
+
+            def _probe_edge(win_start_s: float, win_end_s: float, tag: str) -> list[tuple[float, bool]]:
+                dur_s = max(0.5, win_end_s - win_start_s)
+                prefix = f"e{s_idx:03d}_{tag}_"
+                out_pat = os.path.join(edge_tmp, f"{prefix}%04d.jpg")
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{win_start_s:.3f}", "-t", f"{dur_s:.3f}",
+                    "-i", video_path,
+                    "-vf", "fps=2,scale=384:-1",
+                    "-q:v", "6",
+                    out_pat,
+                ]
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+                out: list[tuple[float, bool]] = []
+                for f_idx, fp in enumerate(sorted(Path(edge_tmp).glob(f"{prefix}*.jpg"))):
+                    t_s = win_start_s + f_idx * 0.5
+                    try:
+                        res = score_frame(fp, disabled_filters=disabled_set, custom_prompts=custom_prompts)
+                        matched = res["category"] == cat and float(res["confidence"]) >= probe_thresh
+                    except Exception:
+                        matched = False
+                    out.append((t_s, matched))
+                return out
+
+            lead_in_start = max(0.0, orig_start_s - probe_win_s)
+            if orig_start_s > lead_in_start + 0.4:
+                in_probes = _probe_edge(lead_in_start, orig_start_s, "in")
+                for t_s, matched in reversed(in_probes):
+                    if matched:
+                        seg["start_ms"] = min(seg["start_ms"], int(t_s * 1000))
+                    else:
+                        break
+
+            out_probes = _probe_edge(orig_end_s, orig_end_s + probe_win_s, "out")
+            for t_s, matched in out_probes:
+                if matched:
+                    seg["end_ms"] = max(seg["end_ms"], int((t_s + 0.5) * 1000))
+                else:
+                    break
+
+            # Small safety pad so scenes never leak a split-second before or after
+            seg["start_ms"] = max(0, seg["start_ms"] - 400)
+            seg["end_ms"] = seg["end_ms"] + 400
+            set_job_progress(
+                job_id,
+                92.0 + ((s_idx + 1) / max(1, total_segs)) * 5.0,
+                f"Refining scene boundaries ({s_idx + 1}/{total_segs})...",
+            )
+    return segments
+
+
 def classify_visual_frames(
     video_path: str,
     ai_engine: str,
@@ -692,236 +910,135 @@ def classify_visual_frames(
     extract_concurrency: int = 2,
     prefiltered_segments: list[dict[str, Any]] | None = None,
     disabled_filters: set[str] | None = None,
+    filter_tuning: dict[str, dict[str, Any]] | None = None,
+    subtitle_cues: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     disabled_set = disabled_filters or set()
+    tuning_map = filter_tuning or {}
+    custom_prompts = _custom_prompts_map(tuning_map)
     active_cats = _active_categories(disabled_set)
     active_cat_map = {c["id"]: c for c in active_cats}
     if not active_cats:
         return []
-    grid_size = max(1, min(10, int(grid_size)))
     concurrency = max(1, min(8, int(concurrency)))
     extract_concurrency = max(1, min(8, int(extract_concurrency)))
-    vlm_provider = "external" if (ai_engine == "external" or (ai_engine == "hybrid" and external_url)) else "ollama"
     eff_onnx = max(1, min(8, int(onnx_concurrency) if onnx_concurrency > 0 else concurrency))
-    eff_vlm = max(
-        1,
-        min(
-            8,
-            (int(api_concurrency) if api_concurrency > 0 else concurrency)
-            if vlm_provider == "external"
-            else (int(ollama_concurrency) if ollama_concurrency > 0 else concurrency),
-        ),
-    )
-    needs_vlm = ai_engine in ("ollama", "external", "hybrid")
-
-    if ai_engine == "ollama" and not ollama_url:
-        return []
-    if ai_engine == "external" and not external_url:
-        return []
-    if ai_engine == "hybrid" and not ollama_url and not external_url:
-        ai_engine = "onnx"
-        needs_vlm = False
-
-    if needs_vlm and vlm_provider == "ollama":
-        set_job_progress(job_id, 21.0, f"Checking Ollama model ({ollama_model})...")
-        ensure_ollama_model(ollama_url, ollama_model)
+    llm_provider = "external" if external_url else "ollama"
 
     segments: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="cd-ai-") as tmp:
-        reuse_onnx = ai_engine == "hybrid" and bool(prefiltered_segments)
-        if reuse_onnx:
-            frames, pts_times = _extract_window_frames(
-                video_path, tmp, prefiltered_segments or [], interval_sec,
-                job_id=job_id, extract_concurrency=extract_concurrency,
-            )
-            total_frames = max(1, len(frames))
-            set_job_progress(job_id, 60.0, f"Reusing ONNX windows ({len(frames)} frames) for VLM...")
-        else:
-            frames, pts_times = _extract_candidate_frames(
-                video_path, tmp, interval_sec, scene_threshold,
-                job_id=job_id, runtime_ms=runtime_ms, extract_concurrency=extract_concurrency,
-            )
-            total_frames = max(1, len(frames))
-            set_job_progress(job_id, 36.0, f"Extracted {len(frames)} frames")
-
-        candidate_indices: list[int] = list(range(len(frames)))
-
-        if ai_engine in ("onnx", "hybrid") and not reuse_onnx:
-            ensure_onnx_loaded(progress_cb=lambda msg: set_job_progress(job_id, 36.2, msg))
-            prefilter_thresh = max(0.35, min_confidence - 0.25)
-            suspicious_indices: list[int] = []
-            onnx_failed = False
-            pct_end = 96.0 if ai_engine == "onnx" else 60.0
-            onnx_workers = eff_onnx
-            completed_onnx = 0
-            onnx_lock = threading.Lock()
-            set_job_progress(job_id, 36.5, f"ONNX CLIP scoring frame 0/{total_frames}")
-
-            def _score_one(idx: int) -> tuple[int, dict[str, Any]]:
-                return idx, score_frame(frames[idx], disabled_filters=disabled_set)
-
-            with ThreadPoolExecutor(max_workers=onnx_workers) as pool:
-                futures = [pool.submit(_score_one, idx) for idx in range(len(frames))]
-                for fut in as_completed(futures):
-                    if is_job_canceled(job_id):
-                        break
-                    try:
-                        idx, res = fut.result()
-                    except Exception:
-                        onnx_failed = True
-                        break
-                    with onnx_lock:
-                        completed_onnx += 1
-                        pct = 36.5 + (completed_onnx / total_frames) * (pct_end - 36.5)
-                        set_job_progress(job_id, pct, f"ONNX CLIP scoring frame {completed_onnx}/{total_frames}")
-                    cat = res["category"]
-                    conf = float(res["confidence"])
-                    if ai_engine == "onnx":
-                        if cat in active_cat_map and conf >= min_confidence:
-                            segments.append(
-                                _make_segment(
-                                    idx, pts_times, interval_sec, cat, res["subcategory"],
-                                    conf, "onnx_clip", f"ONNX CLIP match ({conf:.2f})",
-                                )
-                            )
-                    else:
-                        if cat in active_cat_map and conf >= prefilter_thresh:
-                            suspicious_indices.append(idx)
-
-            suspicious_indices.sort()
-            if ai_engine == "onnx" or is_job_canceled(job_id):
-                return merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
-            if not onnx_failed:
-                candidate_indices = suspicious_indices
-
-        if not needs_vlm or not candidate_indices:
-            return merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
-
-        batch_cap = grid_size * grid_size
-        batches = [candidate_indices[i : i + batch_cap] for i in range(0, len(candidate_indices), batch_cap)]
-        total_batches = max(1, len(batches))
-        total_vlm_frames = len(candidate_indices)
-        start_pct = 60.0 if ai_engine == "hybrid" else 36.5
-        grid_label = f"{grid_size}x{grid_size}" if grid_size > 1 else "1x1"
-        batch_lock = threading.Lock()
-        completed_batches = 0
-        completed_vlm_frames = 0
-        set_job_progress(
-            job_id,
-            start_pct,
-            f"VLM ({vlm_provider}, {grid_label} grid, {eff_vlm}x) · 0/{total_vlm_frames} frames (batch 0/{total_batches})",
+        frames, pts_times = _extract_candidate_frames(
+            video_path, tmp, interval_sec, scene_threshold,
+            job_id=job_id, runtime_ms=runtime_ms, extract_concurrency=extract_concurrency,
         )
+        total_frames = max(1, len(frames))
+        set_job_progress(job_id, 36.0, f"Extracted {len(frames)} frames")
 
-        def _process_batch(b_idx: int, batch_idxs: list[int]) -> list[dict[str, Any]]:
-            nonlocal completed_batches
-            if is_job_canceled(job_id):
-                return []
-            batch_paths = [frames[i] for i in batch_idxs]
-            grid_b64 = _build_grid_image_b64(batch_paths, grid_size)
-            out_segs: list[dict[str, Any]] = []
-            with httpx.Client(timeout=90.0) as client:
-                hits: list[tuple[int, str, float, str]] = []
-                if len(batch_idxs) == 1:
-                    d1 = _call_vlm_json(
-                        client, vlm_provider, ollama_url, ollama_model,
-                        external_url, external_key, external_model,
-                        _build_main_prompt(active_cats), grid_b64, max_tokens=90,
-                    )
-                    cat = str(d1.get("category", "none"))
-                    conf = float(d1.get("confidence", 0.0) or 0.0)
-                    if cat in active_cat_map and conf >= min_confidence:
-                        hits.append((batch_idxs[0], cat, conf, str(d1.get("note", ""))))
-                else:
-                    d1 = _call_vlm_json(
-                        client, vlm_provider, ollama_url, ollama_model,
-                        external_url, external_key, external_model,
-                        _build_grid_prompt(len(batch_idxs), active_cats), grid_b64, max_tokens=200,
-                    )
-                    for h in d1.get("hits", []) or []:
-                        try:
-                            cell = int(h.get("cell", 0)) - 1
-                            cat = str(h.get("category", "none"))
-                            conf = float(h.get("confidence", 0.0) or 0.0)
-                            if 0 <= cell < len(batch_idxs) and cat in active_cat_map and conf >= min_confidence:
-                                hits.append((batch_idxs[cell], cat, conf, str(h.get("note", ""))))
-                        except Exception:
-                            continue
+        if not frames or is_job_canceled(job_id):
+            return []
 
-                def _refine_hit(hit: tuple[int, str, float, str]) -> dict[str, Any]:
-                    frame_idx, cat, conf, note = hit
-                    subcat = ""
-                    valid_subs = {s["id"] for s in active_cat_map[cat]["subcategories"]}
-                    if valid_subs:
-                        single_b64 = base64.b64encode(frames[frame_idx].read_bytes()).decode("ascii")
-                        with httpx.Client(timeout=90.0) as sub_client:
-                            d2 = _call_vlm_json(
-                                sub_client, vlm_provider, ollama_url, ollama_model,
-                                external_url, external_key, external_model,
-                                _build_sub_prompt(cat, active_cat_map), single_b64, max_tokens=90,
-                            )
-                        cand = str(d2.get("subcategory", ""))
-                        if cand in valid_subs:
-                            subcat = cand
-                        if d2.get("note"):
-                            note = str(d2.get("note", ""))
-                    src = "hybrid_ai" if ai_engine == "hybrid" else ("external_ai" if vlm_provider == "external" else "local_ai")
-                    return _make_segment(frame_idx, pts_times, interval_sec, cat, subcat, conf, src, note)
+        ensure_onnx_loaded(progress_cb=lambda msg: set_job_progress(job_id, 36.2, msg))
+        pct_end = 90.0
+        completed_onnx = 0
+        onnx_lock = threading.Lock()
+        onnx_scores: dict[int, tuple[str, str, float, float]] = {}
+        set_job_progress(job_id, 36.5, f"ONNX CLIP scoring frame 0/{total_frames}")
 
-                if len(hits) == 1 or eff_vlm <= 1:
-                    for hit in hits:
-                        if is_job_canceled(job_id):
-                            break
-                        out_segs.append(_refine_hit(hit))
-                elif hits:
-                    with ThreadPoolExecutor(max_workers=min(len(hits), eff_vlm)) as sub_pool:
-                        sub_futs = [sub_pool.submit(_refine_hit, hit) for hit in hits]
-                        for sf in as_completed(sub_futs):
-                            if is_job_canceled(job_id):
-                                break
-                            try:
-                                out_segs.append(sf.result())
-                            except Exception:
-                                continue
+        def _score_one(idx: int) -> tuple[int, dict[str, Any]]:
+            return idx, score_frame(frames[idx], disabled_filters=disabled_set, custom_prompts=custom_prompts)
 
-            with batch_lock:
-                completed_batches += 1
-                completed_vlm_frames += len(batch_idxs)
-                pct = start_pct + (completed_batches / total_batches) * (96.0 - start_pct)
-                set_job_progress(
-                    job_id,
-                    pct,
-                    f"VLM ({vlm_provider}, {grid_label} grid, {eff_vlm}x) · {completed_vlm_frames}/{total_vlm_frames} frames (batch {completed_batches}/{total_batches})",
+        with ThreadPoolExecutor(max_workers=eff_onnx) as pool:
+            futures = [pool.submit(_score_one, idx) for idx in range(len(frames))]
+            for fut in as_completed(futures):
+                if is_job_canceled(job_id):
+                    break
+                try:
+                    idx, res = fut.result()
+                except Exception:
+                    break
+                with onnx_lock:
+                    completed_onnx += 1
+                    pct = 36.5 + (completed_onnx / total_frames) * (pct_end - 36.5)
+                    set_job_progress(job_id, pct, f"ONNX CLIP scoring frame {completed_onnx}/{total_frames}")
+                cat = res["category"]
+                sub = res["subcategory"]
+                conf = float(res["confidence"])
+                eff_thresh = _effective_threshold(cat, sub, min_confidence, tuning_map)
+                if cat in active_cat_map:
+                    onnx_scores[idx] = (cat, sub, conf, eff_thresh)
+
+        if is_job_canceled(job_id):
+            return []
+
+        # 1. Seed strong hits, suppress isolated 1-frame spikes, and extend into adjacent dips
+        seed_idxs = {i for i, (c, _s, cf, th) in onnx_scores.items() if cf >= th}
+        kept: dict[int, tuple[str, str, float, float]] = {}
+        for i in sorted(seed_idxs):
+            c, s, cf, th = onnx_scores[i]
+            has_neighbor = any(
+                j != i and j in onnx_scores and onnx_scores[j][0] == c and onnx_scores[j][2] >= max(0.45, th - 0.14)
+                for j in range(i - 2, i + 3)
+            )
+            if has_neighbor or cf >= min(0.88, th + 0.08):
+                kept[i] = (c, s, cf, th)
+
+        for i in list(kept.keys()):
+            c, _s, _cf, th = kept[i]
+            ext_thresh = max(0.46, th - 0.14)
+            for nb in (i - 1, i + 1):
+                if nb not in kept and nb in onnx_scores:
+                    nc, ns, ncf, nth = onnx_scores[nb]
+                    if nc == c and ncf >= ext_thresh:
+                        kept[nb] = (nc, ns, ncf, nth)
+
+        for i in sorted(kept.keys()):
+            c, s, cf, _th = kept[i]
+            segments.append(
+                _make_segment(
+                    i, pts_times, interval_sec, c, s,
+                    cf, "onnx_clip", f"ONNX CLIP match ({cf:.2f})",
                 )
-            return out_segs
+            )
 
-        try:
-            with ThreadPoolExecutor(max_workers=eff_vlm) as pool:
-                futures = [pool.submit(_process_batch, b_idx, batch_idxs) for b_idx, batch_idxs in enumerate(batches)]
-                for fut in as_completed(futures):
-                    if is_job_canceled(job_id):
-                        break
-                    try:
-                        segments.extend(fut.result())
-                    except Exception:
-                        continue
-        finally:
-            if vlm_provider == "ollama" and ollama_url:
-                unload_ollama_model(ollama_url, ollama_model)
+    segments = merge_adjacent_segments(segments, gap_ms=max(2000, interval_sec * 1500))
+    segments = _refine_onnx_boundaries(
+        video_path, segments, interval_sec, min_confidence,
+        tuning_map, disabled_set, custom_prompts, job_id,
+    )
+    segments = merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
 
-    return merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
+    if subtitle_cues and (ollama_url or external_url) and not is_job_canceled(job_id):
+        segments = _verify_onnx_with_subtitle_context(
+            segments=segments,
+            cues=subtitle_cues,
+            provider=llm_provider,
+            ollama_url=ollama_url,
+            ollama_model=ollama_model,
+            external_url=external_url,
+            external_key=external_key,
+            external_model=external_model,
+            active_cat_map=active_cat_map,
+            job_id=job_id,
+        )
+        if llm_provider == "ollama" and ollama_url:
+            unload_ollama_model(ollama_url, ollama_model)
+
+    return segments
 
 
 def merge_adjacent_segments(segments: list[dict[str, Any]], gap_ms: int = 1500) -> list[dict[str, Any]]:
     if not segments:
         return []
-    ordered = sorted(segments, key=lambda s: (s["category"], s.get("subcategory", ""), s["start_ms"], s["end_ms"]))
+    ordered = sorted(segments, key=lambda s: (s["category"], s["start_ms"], s["end_ms"]))
     merged: list[dict[str, Any]] = [ordered[0]]
     for seg in ordered[1:]:
         prev = merged[-1]
-        same_group = seg["category"] == prev["category"] and seg.get("subcategory", "") == prev.get("subcategory", "")
-        if same_group and seg["start_ms"] <= prev["end_ms"] + gap_ms:
+        if seg["category"] == prev["category"] and seg["start_ms"] <= prev["end_ms"] + gap_ms:
             prev["end_ms"] = max(prev["end_ms"], seg["end_ms"])
-            prev["confidence"] = max(prev["confidence"], seg["confidence"])
+            if seg["confidence"] > prev["confidence"]:
+                prev["confidence"] = seg["confidence"]
+                if seg.get("subcategory"):
+                    prev["subcategory"] = seg["subcategory"]
         else:
             merged.append(seg)
     merged.sort(key=lambda s: (s["start_ms"], s["end_ms"]))
@@ -953,6 +1070,7 @@ def analyze_video(
     external_api_model: str = "",
     prefiltered_segments: list[dict[str, Any]] | None = None,
     disabled_filters: list[str] | None = None,
+    filter_tuning: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     disabled_set = {str(x).strip() for x in (disabled_filters or []) if str(x).strip()}
@@ -984,33 +1102,51 @@ def analyze_video(
         else:
             engine = "none"
 
-    run_flash = _is_filter_enabled("sensory_medical", "flashing_lights", disabled_set)
+    run_flash = _is_filter_enabled("sensory_medical", "rapid_strobe_flashing", disabled_set) or _is_filter_enabled(
+        "sensory_medical", "color_flicker_sirens", disabled_set
+    )
     run_subs = _is_filter_enabled("language_religion", "", disabled_set)
 
     try:
         segments: list[dict[str, Any]] = []
+        subtitle_cues = _load_sidecar_subtitle_cues(video_path)
+        llm_provider = "external" if ext_url else "ollama"
+        has_text_llm = bool(ext_url or effective_url)
+
         if run_flash or run_subs:
             set_job_progress(job_id, 11.0, "Scanning flashing lights & subtitles...")
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=3) as pool:
                 f_flash = pool.submit(detect_flashing_lights, video_path, flash_thresh, job_id, runtime_ms, eff_extract) if run_flash else None
                 f_subs = pool.submit(scan_sidecar_subtitles, video_path, wordlist) if run_subs else None
+                f_sub_llm = (
+                    pool.submit(
+                        scan_subtitles_with_llm,
+                        subtitle_cues, llm_provider, effective_url, effective_model,
+                        ext_url, ext_key, ext_model, disabled_set, min_confidence_clamp(min_conf),
+                        filter_tuning or {}, job_id,
+                    )
+                    if (engine != "none" and has_text_llm and subtitle_cues)
+                    else None
+                )
                 if f_flash is not None:
                     segments.extend(f_flash.result())
                 if f_subs is not None:
                     segments.extend(f_subs.result())
+                if f_sub_llm is not None:
+                    segments.extend(f_sub_llm.result())
 
-        if engine in ("onnx", "hybrid", "ollama", "external") and not is_job_canceled(job_id):
+        if engine != "none" and not is_job_canceled(job_id):
             segments.extend(
                 classify_visual_frames(
                     video_path=video_path,
-                    ai_engine=engine,
+                    ai_engine="onnx",
                     ollama_url=effective_url,
                     ollama_model=effective_model,
                     external_url=ext_url,
                     external_key=ext_key,
                     external_model=ext_model,
                     interval_sec=interval_sec,
-                    grid_size=eff_grid,
+                    grid_size=0,
                     scene_threshold=eff_scene,
                     min_confidence=min_confidence_clamp(min_conf),
                     job_id=job_id,
@@ -1020,8 +1156,9 @@ def analyze_video(
                     ollama_concurrency=eff_ollama,
                     api_concurrency=eff_api,
                     extract_concurrency=eff_extract,
-                    prefiltered_segments=prefiltered_segments,
                     disabled_filters=disabled_set,
+                    filter_tuning=filter_tuning,
+                    subtitle_cues=subtitle_cues,
                 )
             )
 
@@ -1041,15 +1178,12 @@ def analyze_video(
                 k = f"{c}.{sub}"
                 sub_counts[k] = sub_counts.get(k, 0) + 1
 
-        if engine == "onnx":
-            engine_label = "ONNX CLIP (CPU)"
-        elif engine == "hybrid":
-            vlm_name = ext_model if ext_url else effective_model
-            engine_label = f"Hybrid (ONNX + {eff_grid}x{eff_grid} {vlm_name})"
-        elif engine == "external":
-            engine_label = f"External ({eff_grid}x{eff_grid} {ext_model})"
-        elif engine == "ollama":
-            engine_label = f"Ollama ({eff_grid}x{eff_grid} {effective_model})"
+        if engine != "none":
+            if has_text_llm and subtitle_cues:
+                llm_name = ext_model if ext_url else effective_model
+                engine_label = f"ONNX CLIP + Subtitle LLM ({llm_name})"
+            else:
+                engine_label = "ONNX CLIP (CPU)"
         else:
             engine_label = "No AI (subtitles + flash)"
 
@@ -1067,7 +1201,7 @@ def analyze_video(
             "segments": segments,
             "analysis_stats": {
                 "engine": engine_label,
-                "grid_size": eff_grid if engine in ("hybrid", "ollama", "external") else 0,
+                "grid_size": 0,
                 "duration_sec": round(time.monotonic() - started, 1),
                 "total_segments": len(segments),
                 "categories": cat_counts,
@@ -1093,81 +1227,56 @@ def recheck_segment(
     ollama_model: str = "",
 ) -> dict[str, Any]:
     effective_url = (ollama_url or os.getenv("OLLAMA_URL", "")).strip()
-    effective_model = (ollama_model or os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b")).strip()
+    effective_model = (ollama_model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b")).strip()
     if not effective_url:
         return {
             "ai_used": False,
             "confirmed": True,
-            "explanation": "Ollama is not configured; cannot run AI re-verification.",
+            "explanation": "Text LLM (Ollama) is not configured; cannot run subtitle-context re-verification.",
         }
 
-    ensure_ollama_model(effective_url, effective_model)
-    clip_start = max(0.0, start_sec - 2.0)
-    clip_end = max(clip_start + 1.0, end_sec + 2.0)
-    duration = min(30.0, clip_end - clip_start)
+    cues = _load_sidecar_subtitle_cues(video_path)
+    s_ms = int(max(0.0, start_sec - 15.0) * 1000)
+    e_ms = int((end_sec + 15.0) * 1000)
+    nearby = [c["text"] for c in cues if c["end_ms"] >= s_ms and c["start_ms"] <= e_ms]
+    if not nearby:
+        return {
+            "ai_used": False,
+            "confirmed": True,
+            "explanation": "No subtitle dialogue found around this timestamp; keeping visual ONNX detection.",
+        }
 
     target_desc = f"{category}" + (f" ({subcategory})" if subcategory else "")
     prompt = (
-        f"A previous automated pass flagged this clip as '{target_desc}'"
-        + (f" with note: {note!r}. " if note else ". ")
-        + "Inspect these sequential video frames carefully. Is this category genuinely present, "
-        + "or is it a benign false positive (such as normal hugging, CPR, stage makeup, harmless props, or an unrelated scene)? "
+        f"ONNX visual detector flagged this clip as '{target_desc}'"
+        + (f" ({note}). " if note else ". ")
+        + f"Surrounding movie dialogue (+/-15s): {' | '.join(nearby[:14])}\n"
+        + "Based on the dialogue context, is this likely a harmless false positive "
+        + "(such as normal conversation, joke, medical checkup, friendly hug, or metaphor) or genuinely flagged? "
         + 'Respond strictly as JSON: {"confirmed": true|false, "explanation": "short 1-sentence reason"}.'
     )
-
-    with tempfile.TemporaryDirectory(prefix="cd-recheck-") as tmp:
-        out_pat = os.path.join(tmp, "recheck_%04d.jpg")
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-ss", f"{clip_start:.2f}",
-            "-t", f"{duration:.2f}",
-            "-i", video_path,
-            "-vf", "fps=1,scale=512:-1",
-            "-q:v", "5",
-            out_pat,
-        ]
-        subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
-        frames = sorted(Path(tmp).glob("recheck_*.jpg"))[:8]
-        if not frames:
-            return {
-                "ai_used": True,
-                "confirmed": True,
-                "explanation": "Could not extract frames for re-check; keeping segment for safety.",
-            }
-
-        images_b64 = [base64.b64encode(f.read_bytes()).decode("ascii") for f in frames]
-        endpoint = f"{effective_url.rstrip('/')}/api/generate"
-        try:
-            with httpx.Client(timeout=90.0) as client:
-                resp = client.post(
-                    endpoint,
-                    json={
-                        "model": effective_model,
-                        "prompt": prompt,
-                        "images": images_b64,
-                        "stream": False,
-                        "format": "json",
-                        "keep_alive": "1m",
-                    },
-                )
-                if resp.status_code != 200:
-                    return {
-                        "ai_used": True,
-                        "confirmed": True,
-                        "explanation": f"Ollama returned HTTP {resp.status_code}; keeping segment.",
-                    }
-                data = json.loads(resp.json().get("response", "{}"))
-                confirmed = bool(data.get("confirmed", True))
-                explanation = str(data.get("explanation", "")).strip() or (
-                    "AI confirmed the flagged content is present."
-                    if confirmed
-                    else "AI determined this segment is a false positive."
-                )
+    try:
+        with httpx.Client(timeout=45.0) as client:
+            data = _call_text_llm_json(
+                client, "ollama", effective_url, effective_model, "", "", "", prompt, max_tokens=120,
+            )
+            if not data:
                 return {
                     "ai_used": True,
-                    "confirmed": confirmed,
-                    "explanation": explanation[:240],
+                    "confirmed": True,
+                    "explanation": "Text LLM returned an empty response; keeping segment.",
                 }
-        finally:
-            unload_ollama_model(effective_url, effective_model)
+            confirmed = bool(data.get("confirmed", True))
+            explanation = str(data.get("explanation", "")).strip() or (
+                "Subtitle context supports keeping this segment."
+                if confirmed
+                else "Subtitle context indicates this segment is a false positive."
+            )
+            return {
+                "ai_used": True,
+                "confirmed": confirmed,
+                "explanation": explanation[:240],
+            }
+    finally:
+        unload_ollama_model(effective_url, effective_model)
 

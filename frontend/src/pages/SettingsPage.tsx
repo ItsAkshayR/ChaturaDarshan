@@ -73,6 +73,7 @@ export function SettingsPage() {
 
   const [showFilters, setShowFilters] = useState(false);
   const [disabledJobFilters, setDisabledJobFilters] = useState<string[]>([]);
+  const [filterTuning, setFilterTuning] = useState<Record<string, { threshold?: number; prompt?: string }>>({});
   const [expandedJobCats, setExpandedJobCats] = useState<Record<string, boolean>>({});
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
   const toggleSection = (key: string) => setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -103,10 +104,12 @@ export function SettingsPage() {
       setOllamaModel(s.settings.ollama_model || '');
       setSampleInterval(s.settings.ai_sample_interval_sec || '2');
       const rawEngine = (s.settings.ai_engine || '').toLowerCase();
-      if (rawEngine === 'onnx' || rawEngine === 'hybrid' || rawEngine === 'ollama' || rawEngine === 'external' || rawEngine === 'none') {
-        setAiEngine(rawEngine);
+      if (rawEngine === 'none') {
+        setAiEngine('none');
+      } else if (rawEngine) {
+        setAiEngine('onnx');
       } else {
-        setAiEngine(fp.ai_mode === 'none' ? 'none' : 'ollama');
+        setAiEngine(fp.ai_mode === 'none' ? 'none' : 'onnx');
       }
       const gs = Number(s.settings.ai_grid_size || '3');
       setGridSize(Number.isFinite(gs) && gs >= 1 && gs <= 10 ? String(Math.floor(gs)) : '3');
@@ -128,6 +131,12 @@ export function SettingsPage() {
         setDisabledJobFilters(Array.isArray(parsedDisabled) ? parsedDisabled.filter((x) => typeof x === 'string') : []);
       } catch {
         setDisabledJobFilters([]);
+      }
+      try {
+        const parsedTuning = s.settings.ai_filter_tuning ? JSON.parse(s.settings.ai_filter_tuning) : {};
+        setFilterTuning(parsedTuning && typeof parsedTuning === 'object' && !Array.isArray(parsedTuning) ? parsedTuning : {});
+      } catch {
+        setFilterTuning({});
       }
       setLibraries(libs.libraries);
       setRules(fp.rules || {});
@@ -272,11 +281,30 @@ export function SettingsPage() {
     });
   };
 
+  const updateFilterTuning = (key: string, patch: { threshold?: number; prompt?: string }) => {
+    setFilterTuning((prev) => {
+      const cur = prev[key] || {};
+      const nextEntry = { ...cur, ...patch };
+      if (nextEntry.threshold === undefined) delete nextEntry.threshold;
+      if (!nextEntry.prompt) delete nextEntry.prompt;
+      const next = { ...prev };
+      if (nextEntry.threshold === undefined && !nextEntry.prompt) {
+        delete next[key];
+      } else {
+        next[key] = nextEntry;
+      }
+      return next;
+    });
+  };
+
   const onSaveJobFilters = async () => {
     try {
-      await api.updateSettings({ ai_disabled_filters: JSON.stringify(disabledJobFilters) });
+      await api.updateSettings({
+        ai_disabled_filters: JSON.stringify(disabledJobFilters),
+        ai_filter_tuning: JSON.stringify(filterTuning),
+      });
       await loadAll();
-      flash('AI Scene Filtering Job rules saved.');
+      flash('AI Scene Filtering Job rules & fine-tuning saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save AI job filter rules');
     }
@@ -562,23 +590,20 @@ export function SettingsPage() {
             {openSections.ai && (
               <>
                 <p className="text-xs text-zinc-500">
-                  Choose the engine that fits your hardware: fast CPU ONNX (no GPU needed), Hybrid (ONNX pre-filter + grid-batched VLM), Local Ollama VLM, or an External Vision API.
+                  Uses fast CPU ONNX CLIP for visual scene detection + FFmpeg flashing-lights &amp; subtitle scanning. Optionally connect a Text LLM (Ollama or OpenAI-compatible API) for subtitle dialogue filtering and context verification.
                 </p>
             <form onSubmit={onSaveIntegrations} className="space-y-4">
               {/* AI Engine Mode */}
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {[
-                  { id: 'onnx', label: 'Fast CPU (ONNX)', desc: '~1m/movie on any CPU' },
-                  { id: 'hybrid', label: 'Hybrid (ONNX + VLM)', desc: 'Fast + high accuracy' },
-                  { id: 'ollama', label: 'Local VLM (Ollama)', desc: 'Full local VLM scan' },
-                  { id: 'external', label: 'External Vision API', desc: 'OpenAI / Gemini / etc.' },
-                  { id: 'none', label: 'No AI', desc: 'Subtitles & flash only' },
+                  { id: 'onnx', label: 'ONNX CLIP + Subtitle Text AI (Recommended)', desc: 'Fast CPU visual scan + optional Text LLM subtitle context' },
+                  { id: 'none', label: 'No AI (Subtitles + Flash Only)', desc: 'Wordlist & FFmpeg flashing-lights only' },
                 ].map((opt) => (
                   <button
                     key={opt.id}
                     type="button"
                     onClick={() => setAiEngine(opt.id as typeof aiEngine)}
-                    className={`rounded-xl border p-2.5 text-left transition ${
+                    className={`rounded-xl border p-3 text-left transition ${
                       aiEngine === opt.id
                         ? 'border-indigo-500 bg-indigo-600/15'
                         : 'border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950'
@@ -590,84 +615,73 @@ export function SettingsPage() {
                 ))}
               </div>
 
-              {/* Grid Batching (used by Hybrid, Ollama, and External API) */}
-              {(aiEngine === 'hybrid' || aiEngine === 'ollama' || aiEngine === 'external') && (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-zinc-500">
-                      VLM Grid Batching {aiEngine === 'hybrid' ? '(Hybrid VLM Pass)' : ''}
-                    </label>
-                    <div className="flex gap-2">
-                      <select
-                        value={Number(gridSize) >= 1 && Number(gridSize) <= 10 ? String(Math.floor(Number(gridSize))) : '3'}
-                        onChange={(e) => setGridSize(e.target.value)}
-                        className="flex-1 rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                      >
-                        <option value="1">1×1 (Gridless — 1 frame/call)</option>
-                        <option value="2">2×2 (4 frames/call)</option>
-                        <option value="3">3×3 (9 frames/call — Default)</option>
-                        <option value="4">4×4 (16 frames/call)</option>
-                        <option value="5">5×5 (25 frames/call)</option>
-                        <option value="6">6×6 (36 frames/call)</option>
-                        <option value="7">7×7 (49 frames/call)</option>
-                        <option value="8">8×8 (64 frames/call)</option>
-                        <option value="9">9×9 (81 frames/call)</option>
-                        <option value="10">10×10 (100 frames/call)</option>
-                      </select>
-                      <input
-                        type="number"
-                        min={1}
-                        max={10}
-                        value={gridSize}
-                        onChange={(e) => setGridSize(e.target.value)}
-                        title="Custom grid size N (N×N, 1–10)"
-                        className="w-16 rounded-lg border border-zinc-300 bg-zinc-50 px-2 py-2 text-center text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                      />
+              {/* Scan Accuracy Preset + TMDB Key */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                {aiEngine === 'onnx' && (
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-xs font-medium text-zinc-500">Scan Accuracy Preset</label>
+                    <div className="grid grid-cols-3 gap-2">
+                      {[
+                        { label: 'Fast', desc: '3s · Low CPU', interval: '3', scene: '0.30' },
+                        { label: 'Balanced', desc: '2s · Default', interval: '2', scene: '0.22' },
+                        { label: 'High Accuracy', desc: '1s · Best catch', interval: '1', scene: '0.15' },
+                      ].map((p) => {
+                        const active = sampleInterval === p.interval;
+                        return (
+                          <button
+                            key={p.label}
+                            type="button"
+                            onClick={() => {
+                              setSampleInterval(p.interval);
+                              setSceneThreshold(p.scene);
+                            }}
+                            className={`rounded-lg border px-2.5 py-2 text-left text-xs transition ${
+                              active
+                                ? 'border-indigo-500 bg-indigo-600/15 text-indigo-300'
+                                : 'border-zinc-300 bg-zinc-50 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-950 dark:hover:bg-zinc-800'
+                            }`}
+                          >
+                            <div className="font-semibold">{p.label}</div>
+                            <div className="text-[10px] text-zinc-500">{p.desc}</div>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-zinc-500">Sampling Interval</label>
-                    <select
-                      value={sampleInterval}
-                      onChange={(e) => setSampleInterval(e.target.value)}
-                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                    >
-                      <option value="1">1s — Ultra-High Accuracy</option>
-                      <option value="2">2s — High Accuracy (Default)</option>
-                      <option value="3">3s — Balanced</option>
-                      <option value="5">5s — Fast / Low-Power CPU</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-zinc-500">TMDB v3 API Key (optional)</label>
-                    <input
-                      type="password"
-                      value={tmdbKey}
-                      onChange={(e) => setTmdbKey(e.target.value)}
-                      placeholder="TMDB v3 API Key"
-                      className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
-                    />
-                  </div>
+                )}
+                <div className={aiEngine === 'none' ? 'sm:col-span-3' : ''}>
+                  <label className="mb-1 block text-xs font-medium text-zinc-500">TMDB v3 API Key (optional)</label>
+                  <input
+                    type="password"
+                    value={tmdbKey}
+                    onChange={(e) => setTmdbKey(e.target.value)}
+                    placeholder="TMDB v3 API Key"
+                    className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                  />
                 </div>
-              )}
+              </div>
 
-              {/* Local Ollama Settings */}
-              {(aiEngine === 'ollama' || aiEngine === 'hybrid') && (
-                <div className="space-y-2">
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {/* Optional Text LLM for Subtitle Context & Dialogue Filtering */}
+              {aiEngine === 'onnx' && (
+                <div className="space-y-3 rounded-lg border border-zinc-200 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold">Optional Subtitle Text LLM (Context &amp; Dialogue AI)</span>
+                    <span className="text-[11px] text-zinc-500">Text-only: sends subtitle lines (never video frames)</span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <input
                       type="text"
                       value={ollamaURL}
                       onChange={(e) => setOllamaURL(e.target.value)}
-                      placeholder="Ollama Endpoint URL (e.g. http://host.docker.internal:11434)"
-                      className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                      placeholder="Local Ollama URL (e.g. http://host.docker.internal:11434)"
+                      className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
                     />
                     <input
                       type="text"
                       value={ollamaModel}
                       onChange={(e) => setOllamaModel(e.target.value)}
-                      placeholder="Ollama Model (e.g. qwen2.5vl:7b or qwen2.5vl:3b)"
-                      className="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
+                      placeholder="Text Model (e.g. qwen2.5:3b or llama3.2:3b)"
+                      className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
                     />
                   </div>
                   {aiModelStatus && aiModelStatus.available_models.length > 0 && (
@@ -689,24 +703,12 @@ export function SettingsPage() {
                       ))}
                     </div>
                   )}
-                </div>
-              )}
-
-              {/* External OpenAI-Compatible Vision API Settings */}
-              {(aiEngine === 'external' || aiEngine === 'hybrid') && (
-                <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium">
-                      External Vision API {aiEngine === 'hybrid' ? '(Optional: used instead of Ollama for Hybrid)' : '(OpenAI-compatible)'}
-                    </span>
-                    <span className="text-[11px] text-amber-500">Sends sampled frames to external endpoint</span>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 pt-1">
                     <input
                       type="text"
                       value={externalApiUrl}
                       onChange={(e) => setExternalApiUrl(e.target.value)}
-                      placeholder="Base URL (e.g. https://api.openai.com/v1)"
+                      placeholder="Or External Text API URL (https://api.openai.com/v1)"
                       className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
                     />
                     <input
@@ -720,7 +722,7 @@ export function SettingsPage() {
                       type="text"
                       value={externalApiModel}
                       onChange={(e) => setExternalApiModel(e.target.value)}
-                      placeholder="Model (e.g. gpt-4o-mini, gemini-2.5-flash)"
+                      placeholder="Model (e.g. gpt-4o-mini)"
                       className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
                     />
                   </div>
@@ -1026,7 +1028,7 @@ export function SettingsPage() {
                                 className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-indigo-500 hover:text-indigo-400"
                               >
                                 {isOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                                Sub-categories ({subIds.length})
+                                Sub-categories &amp; Fine-Tune ({subIds.length})
                               </button>
                             )}
                           </div>
@@ -1043,28 +1045,107 @@ export function SettingsPage() {
                           </button>
                         </div>
 
-                        {isOpen && subIds.length > 0 && (
-                          <div className="border-t border-zinc-200 px-4 py-2.5 grid gap-2 sm:grid-cols-2 dark:border-zinc-800">
-                            {cat.subcategories.map((sub) => {
-                              const subEnabled = !catDisabled && !disabledJobFilters.includes(`${cat.id}.${sub.id}`);
-                              return (
-                                <button
-                                  key={sub.id}
-                                  type="button"
-                                  onClick={() => toggleJobSubcategory(cat.id, sub.id, subIds)}
-                                  className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition ${
-                                    subEnabled
-                                      ? 'border-emerald-500/30 bg-emerald-500/10 text-zinc-900 dark:text-zinc-100'
-                                      : 'border-zinc-200 bg-zinc-100 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50'
-                                  }`}
-                                >
-                                  <span className="truncate font-medium">{sub.label}</span>
-                                  <span className={`shrink-0 text-[10px] font-semibold uppercase ${subEnabled ? 'text-emerald-400' : 'text-zinc-500'}`}>
-                                    {subEnabled ? 'On' : 'Off'}
-                                  </span>
-                                </button>
-                              );
-                            })}
+                        {isOpen && (
+                          <div className="border-t border-zinc-200 px-4 py-3 space-y-3 dark:border-zinc-800">
+                            <div className="rounded-lg border border-indigo-500/20 bg-indigo-500/5 p-2.5 space-y-2">
+                              <div className="text-[11px] font-semibold text-indigo-400">
+                                Category Fine-Tuning ({cat.label})
+                              </div>
+                              <div className="grid gap-2 sm:grid-cols-3">
+                                <div>
+                                  <label className="mb-1 block text-[10px] text-zinc-500">Sensitivity Threshold</label>
+                                  <select
+                                    value={filterTuning[cat.id]?.threshold ?? ''}
+                                    onChange={(e) =>
+                                      updateFilterTuning(cat.id, {
+                                        threshold: e.target.value ? Number(e.target.value) : undefined,
+                                      })
+                                    }
+                                    className="w-full rounded border border-zinc-300 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
+                                  >
+                                    <option value="">Default (Global)</option>
+                                    <option value="0.45">0.45 · Very Sensitive</option>
+                                    <option value="0.55">0.55 · Sensitive</option>
+                                    <option value="0.65">0.65 · Balanced</option>
+                                    <option value="0.75">0.75 · Strict</option>
+                                    <option value="0.85">0.85 · Very Strict</option>
+                                  </select>
+                                </div>
+                                <div className="sm:col-span-2">
+                                  <label className="mb-1 block text-[10px] text-zinc-500">Custom AI Visual Cue (ONNX &amp; VLM)</label>
+                                  <input
+                                    type="text"
+                                    value={filterTuning[cat.id]?.prompt ?? ''}
+                                    onChange={(e) => updateFilterTuning(cat.id, { prompt: e.target.value })}
+                                    placeholder="Optional extra description or visual cues for this category…"
+                                    className="w-full rounded border border-zinc-300 bg-white px-2.5 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
+                                  />
+                                </div>
+                              </div>
+                            </div>
+
+                            {subIds.length > 0 && (
+                              <div className="grid gap-2 sm:grid-cols-2">
+                                {cat.subcategories.map((sub) => {
+                                  const subKey = `${cat.id}.${sub.id}`;
+                                  const subEnabled = !catDisabled && !disabledJobFilters.includes(subKey);
+                                  const subTune = filterTuning[subKey] || {};
+                                  return (
+                                    <div
+                                      key={sub.id}
+                                      className={`rounded-lg border p-2.5 text-xs space-y-2 transition ${
+                                        subEnabled
+                                          ? 'border-emerald-500/30 bg-emerald-500/10 text-zinc-900 dark:text-zinc-100'
+                                          : 'border-zinc-200 bg-zinc-100 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="truncate font-medium">{sub.label}</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => toggleJobSubcategory(cat.id, sub.id, subIds)}
+                                          className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                                            subEnabled
+                                              ? 'bg-emerald-600/20 text-emerald-400 hover:bg-emerald-600/30'
+                                              : 'bg-zinc-300/60 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400'
+                                          }`}
+                                        >
+                                          {subEnabled ? 'On' : 'Off'}
+                                        </button>
+                                      </div>
+                                      {subEnabled && (
+                                        <div className="grid gap-1.5 sm:grid-cols-3">
+                                          <select
+                                            value={subTune.threshold ?? ''}
+                                            onChange={(e) =>
+                                              updateFilterTuning(subKey, {
+                                                threshold: e.target.value ? Number(e.target.value) : undefined,
+                                              })
+                                            }
+                                            title="Sub-category sensitivity override"
+                                            className="rounded border border-zinc-300 bg-white px-1.5 py-1 text-[11px] dark:border-zinc-700 dark:bg-zinc-900"
+                                          >
+                                            <option value="">Inherit</option>
+                                            <option value="0.45">0.45</option>
+                                            <option value="0.55">0.55</option>
+                                            <option value="0.65">0.65</option>
+                                            <option value="0.75">0.75</option>
+                                            <option value="0.85">0.85</option>
+                                          </select>
+                                          <input
+                                            type="text"
+                                            value={subTune.prompt ?? ''}
+                                            onChange={(e) => updateFilterTuning(subKey, { prompt: e.target.value })}
+                                            placeholder="Custom AI cue…"
+                                            className="sm:col-span-2 rounded border border-zinc-300 bg-white px-2 py-1 text-[11px] dark:border-zinc-700 dark:bg-zinc-900"
+                                          />
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>

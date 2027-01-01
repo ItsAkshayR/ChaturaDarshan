@@ -22,56 +22,104 @@ FILES = {
     "tokenizer": ("tokenizer.json", f"{HF_BASE}/tokenizer.json"),
 }
 
-# Benign contrast prompts so neutral dialogue/landscape frames don't trigger false positives.
+# Benign contrast prompts so neutral cinema frames (dialogue, landscapes, night scenes, credits)
+# don't trigger false positives.
 BENIGN_PROMPTS = [
-    "two people having a normal calm conversation indoors",
-    "a scenic landscape, building exterior, or city street",
-    "people eating dinner, walking, or working in an office",
+    "a movie still of two people having a normal calm conversation indoors",
+    "a close-up portrait of an actor talking, thinking, or looking serious",
+    "two people smiling, shaking hands, or hugging politely as friends or family",
+    "a scenic landscape, building exterior, or city street in daylight or night",
+    "a dark dimly lit room, hallway, or night scene with normal people",
+    "people eating dinner, drinking coffee or water, walking, or working in an office",
+    "people running, playing sports, or dancing happily at a normal party",
+    "cars driving normally on a road or highway",
+    "a crowd of people in a public place, courtroom, or classroom",
+    "a doctor or nurse talking calmly in a clean hospital room",
     "opening or closing movie credits text on a dark screen",
 ]
 
-# Prompt bank per category (and key sub-categories) for CLIP zero-shot cosine scoring.
+# Full v2.0 12-category prompt bank aligned 1:1 with backend/internal/filter/taxonomy.json.
+# Multiple movie-frame phrasings per sub-category improve CLIP zero-shot recall without extra vision cost.
 CATEGORY_PROMPTS: dict[str, list[tuple[str, str]]] = {
-    "nudity": [
-        ("", "explicit nudity, naked human body, exposed genitals or bare breasts"),
-        ("underwear_swimwear", "person in revealing lingerie, underwear, or skimpy bikini"),
-    ],
     "romance_intimacy": [
-        ("kiss_passionate", "two people passionately kissing on the lips, romantic embrace"),
-        ("sex_implied", "intimate bedroom scene, couple making out on a bed"),
+        ("affection_touch", "movie scene of a couple hugging warmly or holding hands"),
+        ("cheek_forehead_kiss", "gentle kiss on the cheek or forehead"),
+        ("romantic_kiss", "two people kissing on the lips, romantic kiss"),
+        ("making_out", "couple making out intensely on a bed or couch"),
+        ("implied_sex", "intimate bedroom scene under sheets, silhouette of couple having sex"),
+        ("explicit_sex", "explicit sexual intercourse, naked couple in sexual act"),
+        ("sexual_assault", "non-consensual sexual assault, person forcing themselves on another"),
     ],
-    "violence_fights": [
-        ("fistfight", "people punching, kicking, brawling in a violent physical fight"),
-        ("gunfire", "person aiming or firing a gun, shootout action scene"),
-        ("weapons_blade", "person attacking with a knife, sword, or sharp weapon"),
+    "nudity_modesty": [
+        ("male_shirtless", "shirtless bare-chested man without a shirt"),
+        ("male_underwear_swimwear", "man wearing only underwear, briefs, or tight swimwear"),
+        ("male_explicit_nudity", "explicit male nudity, naked man with exposed genitals or bare buttocks"),
+        ("female_revealing_attire", "woman in revealing bikini, lingerie, or cleavage-baring outfit"),
+        ("female_partial_nudity", "topless woman, bare breasts, or partial female nudity"),
+        ("female_explicit_nudity", "explicit full frontal female nudity, completely naked woman"),
+        ("suggestive_dancing", "sensual provocative dancing, pole dancing, or striptease"),
     ],
-    "gore": [
-        ("blood_visible", "heavy blood, bleeding wound, bloody injury"),
-        ("graphic_injury", "graphic gore, severe wound, mangled body"),
+    "violence_combat": [
+        ("slap_push_scuffle", "person slapping, pushing, or shoving another person in anger"),
+        ("physical_fighting", "people punching, kicking, brawling in a violent physical fight or martial arts battle"),
+        ("gun_display_threat", "person pointing or threatening someone with a handgun or rifle"),
+        ("gunfire_shootout", "active gunfight shootout, firing guns with muzzle flash"),
+        ("melee_weapons", "person attacking or stabbing with a knife, sword, or machete"),
+        ("explosions_war", "war battlefield explosion, airstrike blast, or military combat"),
+        ("torture_sadism", "person tied up being tortured or interrogated violently"),
+        ("domestic_abuse", "domestic violence, partner aggressively hitting or abusing someone at home"),
     ],
-    "horror_jumpscares": [
-        ("monster_demon", "scary monster, demon, or terrifying horror creature"),
-        ("dark_suspense", "creepy haunted dark room, horror movie scare"),
+    "gore_medical": [
+        ("minor_blood", "small cut, nosebleed, or minor blood stain on face or clothes"),
+        ("heavy_blood_wounds", "heavy bleeding wound, blood splatter, or pool of blood"),
+        ("graphic_gore", "graphic gore, severe mangled wound, or dismemberment"),
+        ("medical_surgery", "hospital surgery operation, open incision, or syringe needle injection"),
+        ("vomit_bodily_fluids", "person vomiting or graphic bodily fluids"),
+        ("corpses_dead_bodies", "dead body corpse, morgue, autopsy, or open casket"),
     ],
-    "substance_use": [
-        ("smoking_vaping", "person smoking a cigarette, cigar, or vaping smoke"),
-        ("alcohol", "person drinking alcohol, liquor bottle, bar shots"),
-        ("hard_drugs", "person injecting drugs with a syringe or snorting powder"),
+    "horror_suspense": [
+        ("jumpscare", "sudden terrifying horror jumpscare face screaming in the dark"),
+        ("monsters_demons_ghosts", "scary monster, demon, zombie, or ghostly creature"),
+        ("body_distortion", "disturbing distorted uncanny face or grotesque body horror"),
+        ("stalking_home_invasion", "masked intruder stalking someone in a dark house"),
+        ("claustrophobia_drowning", "person drowning underwater or trapped in a tight dark space"),
     ],
-    "self_harm": [
-        ("cutting", "person hurting themselves, self-harm with a blade"),
-        ("suicide_attempt", "person attempting suicide, hanging noose or overdose"),
+    "self_harm_trauma": [
+        ("self_harm_cutting", "person cutting or harming their own wrist or arm with a blade"),
+        ("suicide_attempt_depiction", "suicide attempt, hanging noose, or jumping from a ledge"),
+        ("child_harm_distress", "child in danger, crying in distress, or being abducted"),
+        ("miscarriage_infant_loss", "grieving miscarriage or hospital infant loss scene"),
     ],
-    "medical_phobia": [
-        ("needles", "close-up medical syringe needle injection"),
-        ("spiders_snakes", "large spider, snake, or crawling insects"),
-        ("surgery", "hospital surgery, open incision, medical procedure"),
+    "animal_harm": [
+        ("animal_distress", "injured, frightened, or suffering animal in distress"),
+        ("animal_death", "dead or dying animal lying on the ground"),
+        ("animal_slaughter_hunting", "hunting, slaughtering, or butchering an animal"),
+        ("animal_fighting", "dogs or roosters forced into an animal fight"),
     ],
-    "gambling": [
-        ("casino_betting", "casino poker table, roulette wheel, slot machines, gambling chips"),
+    "language_religion": [
+        ("sacred_place_desecration", "fighting, violence, or disrespect inside a temple, church, or mosque"),
     ],
-    "disturbing_abuse": [
-        ("domestic_violence", "person aggressively hitting or threatening another person"),
+    "substances_addiction": [
+        ("smoking_vaping", "person smoking a cigarette, cigar, hookah, vape, or marijuana joint"),
+        ("alcohol_intoxication", "person drinking beer, wine, liquor bottle, or heavily drunk at a bar"),
+        ("hard_drugs_use", "person snorting white powder cocaine or taking illegal pills"),
+        ("drug_needles_overdose", "person injecting drugs with a syringe needle or overdosing"),
+        ("gambling_betting", "casino poker table, roulette wheel, slot machines, or gambling chips"),
+    ],
+    "phobias": [
+        ("snakes_reptiles", "close-up of a snake, viper, or slithering reptile"),
+        ("spiders_insects", "large spider, cockroach, maggots, or swarm of insects"),
+        ("heights_falling", "terrifying view looking down from a high cliff or skyscraper ledge"),
+        ("deep_water_ocean", "dark deep ocean water or menacing shark underwater"),
+        ("clowns_dolls_masks", "creepy scary clown, haunted porcelain doll, or eerie mask"),
+        ("holes_clusters", "tight cluster of holes or trypophobia pattern"),
+        ("fire_burning", "raging building fire or flames engulfing a room"),
+    ],
+    "sensitive_themes": [
+        ("car_crash_disasters", "violent car crash collision, plane crash, or collapsing building"),
+        ("kidnapping_captivity", "kidnapped hostage tied up or chained in captivity"),
+        ("occult_witchcraft_rituals", "occult witchcraft ritual, pentagram, candles, or black magic"),
+        ("sacred_figure_depiction", "religious depiction of a revered deity or prophetic figure"),
     ],
 }
 
@@ -80,8 +128,11 @@ _state: dict[str, Any] = {
     "loaded": False,
     "error": "",
     "vision_sess": None,
+    "text_sess": None,
+    "tokenizer": None,
     "text_embeds": None,
     "prompt_meta": [],  # list of (is_benign, category, subcategory)
+    "custom_embed_cache": {},  # (cat, sub, prompt_text) -> np.ndarray
 }
 
 
@@ -166,6 +217,8 @@ def ensure_onnx_loaded(progress_cb: Any = None) -> tuple[bool, str]:
             text_embeds = text_out / norms
 
             _state["vision_sess"] = vision_sess
+            _state["text_sess"] = text_sess
+            _state["tokenizer"] = tokenizer
             _state["text_embeds"] = text_embeds
             _state["prompt_meta"] = meta
             _state["loaded"] = True
@@ -189,10 +242,59 @@ def _preprocess_image(image_path: Path) -> np.ndarray:
     return np.expand_dims(arr, axis=0)
 
 
-def score_frame(image_path: Path, disabled_filters: set[str] | None = None) -> dict[str, Any]:
+def _get_custom_prompt_embeds(custom_prompts: dict[str, str]) -> list[tuple[str, str, np.ndarray]]:
+    """Encodes and caches user-tuned custom visual prompts on demand."""
+    if not custom_prompts:
+        return []
+    cache: dict[tuple[str, str, str], np.ndarray] = _state["custom_embed_cache"]
+    text_sess = _state["text_sess"]
+    tokenizer = _state["tokenizer"]
+    if text_sess is None or tokenizer is None:
+        return []
+
+    items: list[tuple[str, str, str]] = []
+    missing: list[tuple[str, str, str]] = []
+    for key, prompt_text in custom_prompts.items():
+        pt = (prompt_text or "").strip()
+        if not pt:
+            continue
+        if "." in key:
+            cat, sub = key.split(".", 1)
+        else:
+            cat, sub = key, ""
+        ck = (cat, sub, pt)
+        items.append(ck)
+        if ck not in cache:
+            missing.append(ck)
+
+    if missing:
+        with _lock:
+            to_encode = [ck for ck in missing if ck not in cache]
+            if to_encode:
+                encoded = tokenizer.encode_batch([ck[2] for ck in to_encode])
+                input_ids = np.array([e.ids for e in encoded], dtype=np.int64)
+                attention_mask = np.array([e.attention_mask for e in encoded], dtype=np.int64)
+                text_inputs = {"input_ids": input_ids}
+                input_names = {i.name for i in text_sess.get_inputs()}
+                if "attention_mask" in input_names:
+                    text_inputs["attention_mask"] = attention_mask
+                text_out = text_sess.run(None, text_inputs)[0]
+                norms = np.linalg.norm(text_out, axis=-1, keepdims=True) + 1e-8
+                embeds = text_out / norms
+                for idx, ck in enumerate(to_encode):
+                    cache[ck] = embeds[idx]
+
+    return [(ck[0], ck[1], cache[ck]) for ck in items if ck in cache]
+
+
+def score_frame(
+    image_path: Path,
+    disabled_filters: set[str] | None = None,
+    custom_prompts: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """
-    Returns {"category": str, "subcategory": str, "confidence": float, "suspicious": bool}
-    using CLIP zero-shot softmax against benign vs. flagged prompts.
+    Returns {"category": str, "subcategory": str, "confidence": float}
+    using CLIP zero-shot cosine similarity with pairwise benign contrast (non-diluting across all 12 categories).
     """
     ok, err = ensure_onnx_loaded()
     if not ok:
@@ -207,38 +309,50 @@ def score_frame(image_path: Path, disabled_filters: set[str] | None = None) -> d
     img_out = vision_sess.run(None, {input_name: pixel_values})[0]
     img_embed = img_out / (np.linalg.norm(img_out, axis=-1, keepdims=True) + 1e-8)
 
-    # Cosine similarity scaled by CLIP logit scale (~100)
-    logits = (img_embed @ text_embeds.T)[0] * 35.0
-    exp = np.exp(logits - np.max(logits))
-    probs = exp / np.sum(exp)
+    sims = (img_embed @ text_embeds.T)[0]
 
-    best_benign = 0.0
+    best_benign_sim = -1.0
     best_cat = "none"
     best_sub = ""
-    best_prob = 0.0
-    flagged_sum = 0.0
+    best_sim = -1.0
 
     for idx, (is_benign, cat, sub) in enumerate(meta):
-        p = float(probs[idx])
+        s = float(sims[idx])
         if is_benign:
-            if p > best_benign:
-                best_benign = p
+            if s > best_benign_sim:
+                best_benign_sim = s
         else:
             if disabled_filters and (cat in disabled_filters or (sub and f"{cat}.{sub}" in disabled_filters)):
                 continue
-            flagged_sum += p
-            if p > best_prob:
-                best_prob = p
+            if s > best_sim:
+                best_sim = s
                 best_cat = cat
                 best_sub = sub
 
-    # Normalized confidence comparing top flagged prompt vs top benign prompt
-    rel_conf = best_prob / max(1e-6, best_prob + best_benign)
+    if custom_prompts:
+        for cat, sub, c_embed in _get_custom_prompt_embeds(custom_prompts):
+            if disabled_filters and (cat in disabled_filters or (sub and f"{cat}.{sub}" in disabled_filters)):
+                continue
+            s = float((img_embed[0] @ c_embed))
+            if s > best_sim:
+                best_sim = s
+                best_cat = cat
+                best_sub = sub
+
+    if best_cat == "none" or best_sim < 0.22:
+        return {
+            "category": "none",
+            "subcategory": "",
+            "confidence": 0.0,
+        }
+
+    # Exact 2-way softmax with a +0.01 benign margin bias so ties stay < 0.50
+    margin = max(-20.0, min(20.0, 35.0 * (best_sim - best_benign_sim - 0.01)))
+    rel_conf = 1.0 / (1.0 + float(np.exp(-margin)))
     return {
         "category": best_cat,
         "subcategory": best_sub,
         "confidence": round(rel_conf, 3),
-        "flagged_mass": round(flagged_sum, 3),
     }
 
 

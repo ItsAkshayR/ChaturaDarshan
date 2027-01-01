@@ -424,10 +424,7 @@ export function MediaDetailPage() {
                   className="rounded-xl border border-zinc-300 bg-white px-3 py-3 text-xs font-medium dark:border-zinc-700 dark:bg-zinc-900 disabled:opacity-50"
                 >
                   <option value="default">AI Engine: Default (Server Setting)</option>
-                  <option value="onnx">Fast CPU (ONNX CLIP){cachedEngines.includes('onnx') ? ' ✓ Cached' : ''}</option>
-                  <option value="hybrid">Hybrid (ONNX + VLM Grid){cachedEngines.includes('hybrid') ? ' ✓ Cached' : ''}</option>
-                  <option value="ollama">Local VLM (Ollama){cachedEngines.includes('ollama') ? ' ✓ Cached' : ''}</option>
-                  <option value="external">External Vision API{cachedEngines.includes('external') ? ' ✓ Cached' : ''}</option>
+                  <option value="onnx">ONNX CLIP + Subtitle Text AI{cachedEngines.includes('onnx') ? ' ✓ Cached' : ''}</option>
                   <option value="none">No AI (Subtitles + Flash Only){cachedEngines.includes('none') ? ' ✓ Cached' : ''}</option>
                 </select>
                 <button

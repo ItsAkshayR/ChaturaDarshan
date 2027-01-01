@@ -105,6 +105,19 @@ export function PlayerPage() {
   const [loading, setLoading] = useState(true);
   const [dismissMissingWarn, setDismissMissingWarn] = useState(false);
 
+  useEffect(() => {
+    const syncTracks = () => {
+      const v = videoRef.current;
+      if (!v || !v.textTracks) return;
+      for (let i = 0; i < v.textTracks.length; i += 1) {
+        v.textTracks[i].mode = selectedSub === 'off' ? 'disabled' : 'showing';
+      }
+    };
+    syncTracks();
+    const timer = window.setTimeout(syncTracks, 150);
+    return () => window.clearTimeout(timer);
+  }, [selectedSub, loading]);
+
   // Custom Player UI state
   const [playing, setPlaying] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
@@ -690,6 +703,13 @@ export function PlayerPage() {
                   srcLang={t.language || 'en'}
                   src={`/api/stream/${item.file_id}/subtitles/${t.index}.vtt`}
                   default
+                  onLoad={(e) => {
+                    try {
+                      e.currentTarget.track.mode = 'showing';
+                    } catch {
+                      // ignore
+                    }
+                  }}
                 />
               ))}
           </video>

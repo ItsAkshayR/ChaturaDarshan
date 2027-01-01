@@ -706,6 +706,18 @@ func (r *JobRunner) disabledFilters() []string {
 	return out
 }
 
+func (r *JobRunner) filterTuning() map[string]any {
+	raw := r.aiSetting("ai_filter_tuning")
+	if raw == "" {
+		return map[string]any{}
+	}
+	var out map[string]any
+	if json.Unmarshal([]byte(raw), &out) != nil || out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
 func (r *JobRunner) ollamaOverrides() (string, string, int) {
 	u := r.aiSetting("ollama_url")
 	m := r.aiSetting("ollama_model")
@@ -734,24 +746,6 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, fileID, workerURL, 
 	}
 
 	prefilteredSegments := []Segment{}
-	if NormalizeEngine(effectiveEngine) == "hybrid" {
-		if cachedRaw, cachedRT, _, ok := GetCachedFilter(r.db, fileID, "onnx"); ok {
-			diff := runtimeMS - cachedRT
-			if diff < 0 {
-				diff = -diff
-			}
-			if runtimeMS == 0 || cachedRT == 0 || diff <= 3000 {
-				var cm Manifest
-				if json.Unmarshal([]byte(cachedRaw), &cm) == nil {
-					for _, seg := range cm.Segments {
-						if seg.Category != "sensory_medical" && seg.Category != "profanity_blasphemy" {
-							prefilteredSegments = append(prefilteredSegments, seg)
-						}
-					}
-				}
-			}
-		}
-	}
 
 	payload := map[string]any{
 		"job_id":               jobID,
@@ -779,6 +773,7 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, fileID, workerURL, 
 		"external_api_model":   r.aiSetting("external_api_model"),
 		"prefiltered_segments": prefilteredSegments,
 		"disabled_filters":     r.disabledFilters(),
+		"filter_tuning":        r.filterTuning(),
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -872,20 +867,13 @@ func (r *JobRunner) completeJob(jobID, fileID, filterPath, engineUsed string, ma
 // NormalizeEngine normalizes an AI engine name for filter_cache keys.
 func NormalizeEngine(engine string) string {
 	e := strings.ToLower(strings.TrimSpace(engine))
-	switch {
-	case strings.HasPrefix(e, "hybrid"):
-		return "hybrid"
-	case strings.HasPrefix(e, "onnx"):
-		return "onnx"
-	case strings.HasPrefix(e, "ollama"):
-		return "ollama"
-	case strings.HasPrefix(e, "external"):
-		return "external"
-	case strings.HasPrefix(e, "none"):
-		return "none"
-	default:
-		return e
+	if e == "" {
+		return ""
 	}
+	if strings.HasPrefix(e, "none") {
+		return "none"
+	}
+	return "onnx"
 }
 
 // ResolveMediaKey returns a stable cache key (TMDB movie/episode ID or file hash) plus runtimeMS and filterPath.

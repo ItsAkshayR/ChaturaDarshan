@@ -9,8 +9,7 @@
       "subcategories": [
         { "id": "affection_touch", "label": "Hugging & Holding Hands", "desc": "Warm hugs, holding hands, or arm around shoulder", "detection": "vlm" },
         { "id": "cheek_forehead_kiss", "label": "Cheek or Forehead Kiss", "desc": "Gentle peck on cheek, forehead, or hand", "detection": "vlm" },
-        { "id": "closed_mouth_kiss", "label": "Brief / Closed-Mouth Kiss", "desc": "Short closed-mouth kiss on the lips", "detection": "vlm" },
-        { "id": "passionate_kiss", "label": "Passionate / Open-Mouth Kiss", "desc": "Prolonged or open-mouth kissing", "detection": "vlm" },
+        { "id": "romantic_kiss", "label": "Kissing on the Lips", "desc": "Brief or passionate romantic kissing on the lips", "detection": "vlm" },
         { "id": "making_out", "label": "Making Out (Clothed)", "desc": "Heavy petting or clothed intimacy on bed/couch", "detection": "vlm" },
         { "id": "implied_sex", "label": "Implied Intimacy (Fade-to-Black)", "desc": "Under sheets, silhouettes, or implied sexual intimacy", "detection": "vlm" },
         { "id": "explicit_sex", "label": "Explicit Sexual Content", "desc": "Depicted sexual acts or intercourse", "detection": "vlm" },
@@ -29,7 +28,6 @@
         { "id": "female_revealing_attire", "label": "Revealing Women's Attire", "desc": "Swimwear, lingerie, cleavage, or very revealing outfits", "detection": "vlm" },
         { "id": "female_partial_nudity", "label": "Partial Female Nudity", "desc": "Topless, side, or rear female nudity", "detection": "vlm" },
         { "id": "female_explicit_nudity", "label": "Explicit Female Nudity", "desc": "Full frontal or exposed female nudity", "detection": "vlm" },
-        { "id": "non_sexual_nudity", "label": "Non-Sexual Nudity", "desc": "Artistic, medical, childbirth, or historical nudity", "detection": "vlm" },
         { "id": "suggestive_dancing", "label": "Suggestive or Provocative Dancing", "desc": "Sensual dancing or stripping", "detection": "vlm" }
       ]
     },
@@ -40,8 +38,7 @@
       "detection": "vlm",
       "subcategories": [
         { "id": "slap_push_scuffle", "label": "Slapping, Pushing & Shoving", "desc": "Minor physical altercations or slaps", "detection": "vlm" },
-        { "id": "stylized_action_fight", "label": "Action & Martial Arts Fights", "desc": "Choreographed action, stunts, or superhero fights", "detection": "vlm" },
-        { "id": "brutal_hand_to_hand", "label": "Brutal Beatings & Realistic Fights", "desc": "Prolonged realistic beatings, stomping, or choking", "detection": "vlm" },
+        { "id": "physical_fighting", "label": "Physical Fighting & Brawls", "desc": "Action fights, martial arts, punching, kicking, or brutal brawls", "detection": "vlm" },
         { "id": "gun_display_threat", "label": "Guns Drawn or Threatened", "desc": "Pointing or brandishing firearms without firing", "detection": "vlm" },
         { "id": "gunfire_shootout", "label": "Gunfire & Shootouts", "desc": "Active shooting, gunfights, or bullet impacts", "detection": "vlm" },
         { "id": "melee_weapons", "label": "Knives, Swords & Stabbing", "desc": "Bladed weapons, stabbing, or slashing", "detection": "vlm" },
@@ -125,10 +122,8 @@
       "desc": "Smoking, alcohol, intoxication, drugs, needles, or gambling",
       "detection": "vlm",
       "subcategories": [
-        { "id": "smoking_tobacco_vaping", "label": "Smoking, Cigarettes & Vaping", "desc": "Cigarettes, cigars, hookah, or vapes", "detection": "vlm" },
-        { "id": "alcohol_drinking", "label": "Alcohol & Drinking", "desc": "Beer, wine, spirits, bars, or toasting", "detection": "vlm" },
-        { "id": "drunkenness_intoxication", "label": "Drunkenness & Passing Out", "desc": "Binge drinking, slurring, or passing out", "detection": "vlm" },
-        { "id": "cannabis_marijuana", "label": "Marijuana / Cannabis", "desc": "Smoking or using cannabis or edibles", "detection": "vlm" },
+        { "id": "smoking_vaping", "label": "Smoking, Vaping & Cannabis", "desc": "Cigarettes, cigars, hookah, vapes, or cannabis", "detection": "vlm" },
+        { "id": "alcohol_intoxication", "label": "Alcohol & Intoxication", "desc": "Beer, wine, spirits, bars, or visible drunkenness", "detection": "vlm" },
         { "id": "hard_drugs_use", "label": "Illegal Drugs & Pills", "desc": "Snorting, smoking, or taking illegal drugs", "detection": "vlm" },
         { "id": "drug_needles_overdose", "label": "Drug Needles & Overdose", "desc": "Syringe injection, overdose, or seizures", "detection": "vlm" },
         { "id": "gambling_betting", "label": "Gambling & Betting", "desc": "Casinos, card betting, or compulsive gambling", "detection": "vlm" }

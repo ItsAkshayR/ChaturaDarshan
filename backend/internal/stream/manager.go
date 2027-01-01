@@ -314,7 +314,7 @@ func (m *Manager) ExtractSubtitleVTT(ctx context.Context, inputPath string, stre
 		return os.ReadFile(inputPath)
 	}
 
-	subCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	subCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 
 	args := []string{"-hide_banner", "-loglevel", "error", "-i", inputPath}
