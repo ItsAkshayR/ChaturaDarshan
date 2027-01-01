@@ -714,6 +714,7 @@ def classify_visual_frames(
             onnx_workers = eff_onnx
             completed_onnx = 0
             onnx_lock = threading.Lock()
+            set_job_progress(job_id, 36.5, f"ONNX CLIP scoring frame 0/{total_frames}")
 
             def _score_one(idx: int) -> tuple[int, dict[str, Any]]:
                 return idx, score_frame(frames[idx])
@@ -758,10 +759,17 @@ def classify_visual_frames(
         batch_cap = grid_size * grid_size
         batches = [candidate_indices[i : i + batch_cap] for i in range(0, len(candidate_indices), batch_cap)]
         total_batches = max(1, len(batches))
+        total_vlm_frames = len(candidate_indices)
         start_pct = 60.0 if ai_engine == "hybrid" else 36.5
         grid_label = f"{grid_size}x{grid_size}" if grid_size > 1 else "1x1"
         batch_lock = threading.Lock()
         completed_batches = 0
+        completed_vlm_frames = 0
+        set_job_progress(
+            job_id,
+            start_pct,
+            f"VLM ({vlm_provider}, {grid_label} grid, {eff_vlm}x) · 0/{total_vlm_frames} frames (batch 0/{total_batches})",
+        )
 
         def _process_batch(b_idx: int, batch_idxs: list[int]) -> list[dict[str, Any]]:
             nonlocal completed_batches
@@ -835,8 +843,13 @@ def classify_visual_frames(
 
             with batch_lock:
                 completed_batches += 1
+                completed_vlm_frames += len(batch_idxs)
                 pct = start_pct + (completed_batches / total_batches) * (96.0 - start_pct)
-                set_job_progress(job_id, pct, f"VLM ({vlm_provider}, {grid_label} grid, {eff_vlm}x) batch {completed_batches}/{total_batches}")
+                set_job_progress(
+                    job_id,
+                    pct,
+                    f"VLM ({vlm_provider}, {grid_label} grid, {eff_vlm}x) · {completed_vlm_frames}/{total_vlm_frames} frames (batch {completed_batches}/{total_batches})",
+                )
             return out_segs
 
         try:

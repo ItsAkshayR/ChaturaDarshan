@@ -1,4 +1,5 @@
 import os
+from typing import Any
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
@@ -39,7 +40,7 @@ class AnalyzeRequest(BaseModel):
     external_api_url: str = ""
     external_api_key: str = ""
     external_api_model: str = ""
-    prefiltered_segments: list[dict[str, Any]] = Field(default_factory=list)
+    prefiltered_segments: list[dict[str, Any]] | None = Field(default_factory=list)
 
 
 class RecheckRequest(BaseModel):
@@ -109,7 +110,7 @@ def analyze(req: AnalyzeRequest):
         external_api_url=req.external_api_url,
         external_api_key=req.external_api_key,
         external_api_model=req.external_api_model,
-        prefiltered_segments=req.prefiltered_segments,
+        prefiltered_segments=req.prefiltered_segments or [],
     )
 
 

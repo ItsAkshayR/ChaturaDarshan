@@ -386,7 +386,7 @@ func (r *JobRunner) CancelJob(jobID string) error {
 		cancelFn()
 	}
 
-	if workerURL := r.aiWorkerURL(); workerURL != "" {
+	if workerURL := r.configuredAIWorkerURL(); workerURL != "" {
 		go func() {
 			c := &http.Client{Timeout: 5 * time.Second}
 			resp, err := c.Post(workerURL+"/cancel/"+jobID, "application/json", nil)
@@ -491,14 +491,7 @@ func (r *JobRunner) loop() {
 	}
 }
 
-func (r *JobRunner) aiWorkerURL() string {
-	engine := strings.ToLower(r.aiSetting("ai_engine"))
-	if engine == "none" {
-		return ""
-	}
-	if engine == "" && os.Getenv("CD_AI_MODE") == "none" {
-		return ""
-	}
+func (r *JobRunner) configuredAIWorkerURL() string {
 	var v string
 	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'ai_worker_url'`).Scan(&v)
 	v = strings.TrimRight(strings.TrimSpace(v), "/")
@@ -506,6 +499,27 @@ func (r *JobRunner) aiWorkerURL() string {
 		return v
 	}
 	return r.defaultURL
+}
+
+func (r *JobRunner) aiWorkerURLForEngine(engineOverride string) string {
+	eff := strings.ToLower(strings.TrimSpace(engineOverride))
+	if eff == "none" {
+		return ""
+	}
+	if eff == "" {
+		engine := strings.ToLower(r.aiSetting("ai_engine"))
+		if engine == "none" {
+			return ""
+		}
+		if engine == "" && os.Getenv("CD_AI_MODE") == "none" {
+			return ""
+		}
+	}
+	return r.configuredAIWorkerURL()
+}
+
+func (r *JobRunner) aiWorkerURL() string {
+	return r.aiWorkerURLForEngine("")
 }
 
 func buildManifestStats(engine string, gridSize int, durationSec float64, m *Manifest) *AnalysisStats {
@@ -589,7 +603,8 @@ func (r *JobRunner) processJob(jobID string) {
 	}
 
 	// 1. Try Local AI Worker microservice if configured (unless job explicitly requested "none")
-	if workerURL := r.aiWorkerURL(); workerURL != "" && strings.ToLower(engineOverride) != "none" {
+	explicitAI := strings.TrimSpace(engineOverride) != "" && strings.ToLower(strings.TrimSpace(engineOverride)) != "none"
+	if workerURL := r.aiWorkerURLForEngine(engineOverride); workerURL != "" {
 		_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 10, stage = 'Starting AI worker...', updated_at = datetime('now') WHERE id = ?`, jobID)
 		manifest, err := r.callAIWorker(jobCtx, jobID, fileID, workerURL, filePath, filterPath, title, fileHash, runtimeMS, terms, engineOverride)
 		if jobCtx.Err() == context.Canceled {
@@ -614,7 +629,14 @@ func (r *JobRunner) processJob(jobID string) {
 			r.completeJob(jobID, fileID, filterPath, eng, manifest)
 			return
 		}
+		if explicitAI {
+			r.failJob(jobID, fileID, fmt.Sprintf("ai-worker error: %v", err))
+			return
+		}
 		log.Printf("ai-worker unavailable (%v); falling back to built-in scanner for %s", err, filePath)
+	} else if explicitAI {
+		r.failJob(jobID, fileID, "ai-worker URL is not configured")
+		return
 	}
 
 	// 2. Built-in fallback (No-AI mode or worker offline): scan sidecar subtitle tracks + emit valid .filter.json
@@ -691,7 +713,7 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, fileID, workerURL, 
 		effectiveEngine = r.aiSetting("ai_engine")
 	}
 
-	var prefilteredSegments []Segment
+	prefilteredSegments := []Segment{}
 	if NormalizeEngine(effectiveEngine) == "hybrid" {
 		if cachedRaw, cachedRT, _, ok := GetCachedFilter(r.db, fileID, "onnx"); ok {
 			diff := runtimeMS - cachedRT
@@ -768,15 +790,13 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, fileID, workerURL, 
 				}
 				if err := json.NewDecoder(resp.Body).Decode(&p); err == nil {
 					nextPct := p.ProgressPct
-					if nextPct <= lastPct && lastPct < 98.5 {
-						// Tiny heartbeat so UI moves visibly even during long single-step operations
-						nextPct = lastPct + 0.01
-					}
 					if nextPct > 99.0 {
 						nextPct = 99.0
 					}
 					if nextPct > lastPct || (p.Stage != "" && p.Stage != lastStage) {
-						lastPct = nextPct
+						if nextPct > lastPct {
+							lastPct = nextPct
+						}
 						if p.Stage != "" {
 							lastStage = p.Stage
 						}
