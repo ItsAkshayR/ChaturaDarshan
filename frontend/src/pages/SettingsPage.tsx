@@ -855,18 +855,18 @@ export function SettingsPage() {
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div>
                     <label className="mb-1 block text-xs font-medium text-zinc-500">
-                      ONNX / MobileCLIP Workers (1–8)
+                      ONNX / MobileCLIP Workers (1–32)
                     </label>
                     <input
                       type="number"
                       min="1"
-                      max="8"
+                      max="32"
                       value={aiOnnxConcurrency}
                       onChange={(e) => setAiOnnxConcurrency(e.target.value)}
                       className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
                     />
                     <p className="mt-1 text-[11px] text-zinc-500">
-                      Lightweight CPU/RAM (~100–300 MB). Safe at <code>2–4</code> on most servers.
+                      Lightweight CPU/RAM (~100–300 MB). Match your CPU cores (e.g. <code>4–16</code>, up to <code>32</code>).
                     </p>
                   </div>
                   <div>
@@ -935,18 +935,18 @@ export function SettingsPage() {
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-zinc-500">
-                      FFmpeg Frame &amp; Flash Workers (1–8)
+                      FFmpeg Frame &amp; Flash Workers (1–32)
                     </label>
                     <input
                       type="number"
                       min="1"
-                      max="8"
+                      max="32"
                       value={aiExtractConcurrency}
                       onChange={(e) => setAiExtractConcurrency(e.target.value)}
                       className="w-full rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950"
                     />
                     <p className="mt-1 text-[11px] text-zinc-500">
-                      Splits Flashing Lights &amp; Key Frame extraction across parallel CPU chunks.
+                      Splits Flashing Lights &amp; Key Frame extraction across parallel CPU chunks (up to <code>32</code>).
                     </p>
                   </div>
                 </div>

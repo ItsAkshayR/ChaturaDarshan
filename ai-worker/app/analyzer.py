@@ -154,7 +154,7 @@ def detect_flashing_lights(
     """Uses FFmpeg signalstats metadata to detect rapid luminance swings (strobe/flashing lights)."""
     total_sec = (runtime_ms / 1000.0) if runtime_ms > 0 else 0.0
     est_total_frames = max(1, int(round(total_sec * 4.0))) if total_sec > 0 else 0
-    n_workers = max(1, min(8, int(extract_concurrency))) if total_sec >= 30.0 else 1
+    n_workers = max(1, min(32, int(extract_concurrency))) if total_sec >= 30.0 else 1
 
     def _flash_stage(done_frames: int) -> str:
         w_tag = f" ({n_workers}x)" if n_workers > 1 else ""
@@ -433,7 +433,7 @@ def _extract_candidate_frames(
 ) -> tuple[list[Path], list[float]]:
     total_sec = (runtime_ms / 1000.0) if runtime_ms > 0 else 0.0
     est_total = max(1, int(total_sec / max(1, interval_sec))) if total_sec > 0 else 0
-    n_workers = max(1, min(8, int(extract_concurrency))) if total_sec >= 30.0 else 1
+    n_workers = max(1, min(32, int(extract_concurrency))) if total_sec >= 30.0 else 1
 
     if scene_threshold > 0:
         vf = (
@@ -900,7 +900,7 @@ def _refine_onnx_boundaries(
     if not segments or is_job_canceled(job_id):
         return segments
     total_sec = (runtime_ms / 1000.0) if runtime_ms > 0 else 0.0
-    eff_workers = max(1, min(4, int(onnx_concurrency)))
+    eff_workers = max(1, min(32, int(onnx_concurrency)))
     with tempfile.TemporaryDirectory(prefix="cd-onnx-edge-") as edge_tmp:
         total_segs = len(segments)
         for s_idx, seg in enumerate(segments):
@@ -952,20 +952,38 @@ def _refine_onnx_boundaries(
                 if not fps_files:
                     return []
 
-                def _score_probe(item: tuple[int, Path]) -> tuple[float, bool]:
+                def _score_probe(item: tuple[int, Path]) -> tuple[float, float]:
                     f_idx, fp = item
                     t_s = win_start_s + f_idx * step_s
                     try:
-                        res = score_frame(fp, disabled_filters=disabled_set, custom_prompts=custom_prompts)
-                        matched = res["category"] in match_cats and float(res["confidence"]) >= probe_thresh
+                        res = score_frame(
+                            fp,
+                            disabled_filters=disabled_set,
+                            custom_prompts=custom_prompts,
+                            multi_crop=is_sensitive,
+                        )
+                        score = float(res["confidence"]) if res["category"] in match_cats else 0.0
                     except Exception:
-                        matched = False
-                    return t_s, matched
+                        score = 0.0
+                    return t_s, score
 
                 if eff_workers > 1 and len(fps_files) > 2:
                     with ThreadPoolExecutor(max_workers=min(eff_workers, len(fps_files))) as pool:
-                        return list(pool.map(_score_probe, enumerate(fps_files)))
-                return [_score_probe(item) for item in enumerate(fps_files)]
+                        raw_scores = list(pool.map(_score_probe, enumerate(fps_files)))
+                else:
+                    raw_scores = [_score_probe(item) for item in enumerate(fps_files)]
+
+                n = len(raw_scores)
+                smoothed: list[tuple[float, bool]] = []
+                for idx, (t_s, sc) in enumerate(raw_scores):
+                    if n >= 3:
+                        prev_sc = raw_scores[idx - 1][1] if idx > 0 else sc
+                        next_sc = raw_scores[idx + 1][1] if idx + 1 < n else sc
+                        eff_sc = 0.25 * prev_sc + 0.50 * sc + 0.25 * next_sc
+                    else:
+                        eff_sc = sc
+                    smoothed.append((t_s, eff_sc >= probe_thresh))
+                return smoothed
 
             lead_in_end = orig_start_s
             for exp_idx in range(max_expansions + 1):
@@ -1066,8 +1084,8 @@ def classify_visual_frames(
     if not active_cats:
         return []
     concurrency = max(1, min(8, int(concurrency)))
-    extract_concurrency = max(1, min(8, int(extract_concurrency)))
-    eff_onnx = max(1, min(8, int(onnx_concurrency) if onnx_concurrency > 0 else concurrency))
+    extract_concurrency = max(1, min(32, int(extract_concurrency)))
+    eff_onnx = max(1, min(32, int(onnx_concurrency) if onnx_concurrency > 0 else concurrency))
     llm_provider = "external" if external_url else "ollama"
 
     segments: list[dict[str, Any]] = []
@@ -1238,10 +1256,10 @@ def analyze_video(
     raw_grid = grid_size if grid_size > 0 else int(os.getenv("AI_GRID_SIZE", "3"))
     eff_grid = max(1, min(10, raw_grid))
     eff_concurrency = max(1, min(8, concurrency if concurrency > 0 else int(os.getenv("AI_CONCURRENCY", "2"))))
-    eff_onnx = max(1, min(8, onnx_concurrency if onnx_concurrency > 0 else int(os.getenv("AI_ONNX_CONCURRENCY", str(eff_concurrency)))))
+    eff_onnx = max(1, min(32, onnx_concurrency if onnx_concurrency > 0 else int(os.getenv("AI_ONNX_CONCURRENCY", str(eff_concurrency)))))
     eff_ollama = max(1, min(8, ollama_concurrency if ollama_concurrency > 0 else int(os.getenv("AI_OLLAMA_CONCURRENCY", "1"))))
     eff_api = max(1, min(8, api_concurrency if api_concurrency > 0 else int(os.getenv("AI_API_CONCURRENCY", "4"))))
-    eff_extract = max(1, min(8, extract_concurrency if extract_concurrency > 0 else int(os.getenv("AI_EXTRACT_CONCURRENCY", "2"))))
+    eff_extract = max(1, min(32, extract_concurrency if extract_concurrency > 0 else int(os.getenv("AI_EXTRACT_CONCURRENCY", "2"))))
     eff_scene = scene_threshold if scene_threshold >= 0 else float(os.getenv("SCENE_THRESHOLD", "0.22"))
 
     engine = (ai_engine or os.getenv("AI_ENGINE", "")).strip().lower()

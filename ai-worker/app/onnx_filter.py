@@ -234,16 +234,22 @@ def ensure_onnx_loaded(progress_cb: Any = None) -> tuple[bool, str]:
             return False, msg
 
 
-def _preprocess_image(image_path: Path) -> np.ndarray:
+def _preprocess_pil(img: Any) -> np.ndarray:
     from PIL import Image
 
-    img = Image.open(image_path).convert("RGB").resize((224, 224), Image.Resampling.BILINEAR)
-    arr = np.asarray(img, dtype=np.float32) / 255.0
+    resized = img.resize((224, 224), Image.Resampling.BILINEAR)
+    arr = np.asarray(resized, dtype=np.float32) / 255.0
     mean = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
     std = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
     arr = (arr - mean) / std
     arr = np.transpose(arr, (2, 0, 1))
     return np.expand_dims(arr, axis=0)
+
+
+def _preprocess_image(image_path: Path) -> np.ndarray:
+    from PIL import Image
+
+    return _preprocess_pil(Image.open(image_path).convert("RGB"))
 
 
 def _get_custom_prompt_embeds(custom_prompts: dict[str, str]) -> list[tuple[str, str, np.ndarray]]:
@@ -291,28 +297,13 @@ def _get_custom_prompt_embeds(custom_prompts: dict[str, str]) -> list[tuple[str,
     return [(ck[0], ck[1], cache[ck]) for ck in items if ck in cache]
 
 
-def score_frame(
-    image_path: Path,
-    disabled_filters: set[str] | None = None,
-    custom_prompts: dict[str, str] | None = None,
+def _score_embed(
+    img_embed: np.ndarray,
+    text_embeds: np.ndarray,
+    meta: list[tuple[bool, str, str]],
+    disabled_filters: set[str] | None,
+    custom_embeds: list[tuple[str, str, np.ndarray]],
 ) -> dict[str, Any]:
-    """
-    Returns {"category": str, "subcategory": str, "confidence": float}
-    using CLIP zero-shot cosine similarity with pairwise benign contrast (non-diluting across all 12 categories).
-    """
-    ok, err = ensure_onnx_loaded()
-    if not ok:
-        raise RuntimeError(err)
-
-    vision_sess = _state["vision_sess"]
-    text_embeds = _state["text_embeds"]
-    meta = _state["prompt_meta"]
-
-    pixel_values = _preprocess_image(image_path)
-    input_name = vision_sess.get_inputs()[0].name
-    img_out = vision_sess.run(None, {input_name: pixel_values})[0]
-    img_embed = img_out / (np.linalg.norm(img_out, axis=-1, keepdims=True) + 1e-8)
-
     sims = (img_embed @ text_embeds.T)[0]
 
     best_benign_sim = -1.0
@@ -333,15 +324,14 @@ def score_frame(
                 best_cat = cat
                 best_sub = sub
 
-    if custom_prompts:
-        for cat, sub, c_embed in _get_custom_prompt_embeds(custom_prompts):
-            if disabled_filters and (cat in disabled_filters or (sub and f"{cat}.{sub}" in disabled_filters)):
-                continue
-            s = float((img_embed[0] @ c_embed))
-            if s > best_sim:
-                best_sim = s
-                best_cat = cat
-                best_sub = sub
+    for cat, sub, c_embed in custom_embeds:
+        if disabled_filters and (cat in disabled_filters or (sub and f"{cat}.{sub}" in disabled_filters)):
+            continue
+        s = float((img_embed[0] @ c_embed))
+        if s > best_sim:
+            best_sim = s
+            best_cat = cat
+            best_sub = sub
 
     high_recall = best_cat in ("romance_intimacy", "nudity_modesty")
     sim_floor = 0.20 if high_recall else 0.22
@@ -361,6 +351,54 @@ def score_frame(
         "subcategory": best_sub,
         "confidence": round(rel_conf, 3),
     }
+
+
+def score_frame(
+    image_path: Path,
+    disabled_filters: set[str] | None = None,
+    custom_prompts: dict[str, str] | None = None,
+    multi_crop: bool = False,
+) -> dict[str, Any]:
+    """
+    Returns {"category": str, "subcategory": str, "confidence": float}
+    using CLIP zero-shot cosine similarity with pairwise benign contrast (non-diluting across all 12 categories).
+    When multi_crop=True, also scores a center crop and keeps whichever score is higher (full frame is never dropped).
+    """
+    ok, err = ensure_onnx_loaded()
+    if not ok:
+        raise RuntimeError(err)
+
+    from PIL import Image
+
+    vision_sess = _state["vision_sess"]
+    text_embeds = _state["text_embeds"]
+    meta = _state["prompt_meta"]
+    input_name = vision_sess.get_inputs()[0].name
+    custom_embeds = _get_custom_prompt_embeds(custom_prompts) if custom_prompts else []
+
+    pil_img = Image.open(image_path).convert("RGB")
+    full_pv = _preprocess_pil(pil_img)
+    img_out = vision_sess.run(None, {input_name: full_pv})[0]
+    img_embed = img_out / (np.linalg.norm(img_out, axis=-1, keepdims=True) + 1e-8)
+    best = _score_embed(img_embed, text_embeds, meta, disabled_filters, custom_embeds)
+
+    if multi_crop:
+        w, h = pil_img.size
+        side = min(w, h)
+        if side >= 64 and (w / max(1, h) > 1.25 or h / max(1, w) > 1.25):
+            # Take a central 75%-to-100% square crop to catch kisses/nudity shrunk by 16:9->1:1 squishing
+            crop_size = max(64, int(side * 0.90))
+            left = (w - crop_size) // 2
+            top = (h - crop_size) // 2
+            crop_img = pil_img.crop((left, top, left + crop_size, top + crop_size))
+            crop_pv = _preprocess_pil(crop_img)
+            c_out = vision_sess.run(None, {input_name: crop_pv})[0]
+            c_embed = c_out / (np.linalg.norm(c_out, axis=-1, keepdims=True) + 1e-8)
+            crop_res = _score_embed(c_embed, text_embeds, meta, disabled_filters, custom_embeds)
+            if float(crop_res["confidence"]) > float(best["confidence"]):
+                best = crop_res
+
+    return best
 
 
 def onnx_model_status() -> str:

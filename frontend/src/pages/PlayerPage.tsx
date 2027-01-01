@@ -71,6 +71,52 @@ function resolveSegmentAction(rules: Record<string, FilterAction>, category: str
   return rules[category] || 'allow';
 }
 
+interface SubtitleCue {
+  start: number;
+  end: number;
+  text: string;
+}
+
+function parseVttTime(raw: string): number {
+  const clean = raw.trim().replace(',', '.');
+  const parts = clean.split(':');
+  if (parts.length === 3) {
+    return Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2]);
+  }
+  if (parts.length === 2) {
+    return Number(parts[0]) * 60 + Number(parts[1]);
+  }
+  return NaN;
+}
+
+function parseWebVTT(vttText: string): SubtitleCue[] {
+  const normalized = vttText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const blocks = normalized.split(/\n{2,}/);
+  const cues: SubtitleCue[] = [];
+  for (const blk of blocks) {
+    const lines = blk.split('\n').map((l) => l.trimEnd());
+    const timingIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timingIdx < 0) continue;
+    const timingLine = lines[timingIdx];
+    const [startRaw, endRest] = timingLine.split('-->');
+    if (!startRaw || !endRest) continue;
+    const endRaw = endRest.trim().split(/\s+/)[0];
+    const start = parseVttTime(startRaw);
+    const end = parseVttTime(endRaw);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    const rawText = lines
+      .slice(timingIdx + 1)
+      .join('\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\{\\[^}]*\}/g, '')
+      .trim();
+    if (rawText) {
+      cues.push({ start, end, text: rawText });
+    }
+  }
+  return cues;
+}
+
 export function PlayerPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -111,22 +157,62 @@ export function PlayerPage() {
 
   const [selectedSub, setSelectedSub] = useState<string>('off');
   const [showSubMenu, setShowSubMenu] = useState(false);
+  const [subtitleCues, setSubtitleCues] = useState<SubtitleCue[]>([]);
+  const [subLoading, setSubLoading] = useState(false);
+  const subtitleCacheRef = useRef<Record<string, SubtitleCue[]>>({});
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [dismissMissingWarn, setDismissMissingWarn] = useState(false);
 
   useEffect(() => {
-    const syncTracks = () => {
-      const v = videoRef.current;
-      if (!v || !v.textTracks) return;
-      for (let i = 0; i < v.textTracks.length; i += 1) {
-        v.textTracks[i].mode = selectedSub === 'off' ? 'disabled' : 'showing';
-      }
+    if (!item || selectedSub === 'off') {
+      setSubtitleCues([]);
+      setSubLoading(false);
+      return;
+    }
+    const cacheKey = `${item.file_id}:${selectedSub}`;
+    const cached = subtitleCacheRef.current[cacheKey];
+    if (cached) {
+      setSubtitleCues(cached);
+      setSubLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setSubLoading(true);
+    fetch(`/api/stream/${item.file_id}/subtitles/${selectedSub}.vtt`, {
+      credentials: 'include',
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const msg = await res.text().catch(() => '');
+          throw new Error(msg || `HTTP ${res.status}`);
+        }
+        return res.text();
+      })
+      .then((text) => {
+        if (cancelled) return;
+        const parsed = parseWebVTT(text);
+        subtitleCacheRef.current[cacheKey] = parsed;
+        setSubtitleCues(parsed);
+        if (parsed.length === 0) {
+          addToast('Selected subtitle track is empty or unsupported.', 'info');
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setSubtitleCues([]);
+        addToast(
+          `Failed to load subtitles: ${err instanceof Error ? err.message : 'unknown error'}`,
+          'error',
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setSubLoading(false);
+      });
+    return () => {
+      cancelled = true;
     };
-    syncTracks();
-    const timer = window.setTimeout(syncTracks, 150);
-    return () => window.clearTimeout(timer);
-  }, [selectedSub, loading]);
+  }, [item?.file_id, selectedSub, addToast]);
 
   // Custom Player UI state
   const [playing, setPlaying] = useState(false);
@@ -554,6 +640,34 @@ export function PlayerPage() {
     }
   };
 
+  const trimCurrentReviewScene = (field: 'start_ms' | 'end_ms', deltaMs: number) => {
+    if (!currentReviewSeg || !manifest) return;
+    const maxMs = Math.max(0, Math.round(trueDurationSec * 1000));
+    setManifest({
+      ...manifest,
+      segments: manifest.segments.map((s) => {
+        if (s.id !== currentReviewSeg.id) return s;
+        if (field === 'start_ms') {
+          const nextStart = Math.max(0, Math.min(s.end_ms - 250, s.start_ms + deltaMs));
+          return { ...s, start_ms: nextStart };
+        }
+        const upper = maxMs > 0 ? maxMs : s.end_ms + Math.max(0, deltaMs);
+        const nextEnd = Math.min(upper, Math.max(s.start_ms + 250, s.end_ms + deltaMs));
+        return { ...s, end_ms: nextEnd };
+      }),
+    });
+  };
+
+  const saveReviewManifest = async () => {
+    if (!item || !manifest) return;
+    try {
+      await api.saveManifest(item.file_id, manifest);
+      addToast('Saved trimmed timestamps to .filter.json.', 'success');
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : 'Failed to save .filter.json', 'error');
+    }
+  };
+
   const togglePlay = () => {
     const v = videoRef.current;
     if (!v) return;
@@ -815,28 +929,36 @@ export function PlayerPage() {
             onDoubleClick={toggleFullscreen}
             style={blurActive ? { filter: 'blur(28px)' } : undefined}
             className="aspect-video w-full bg-black cursor-pointer transition-[filter] duration-150"
-          >
-            {item?.subtitle_tracks
-              ?.filter((t) => selectedSub === String(t.index))
-              .map((t) => (
-                <track
-                  key={t.index}
-                  kind="subtitles"
-                  label={t.title || t.language || `Track ${t.index}`}
-                  srcLang={t.language || 'en'}
-                  src={`/api/stream/${item.file_id}/subtitles/${t.index}.vtt`}
-                  default
-                  onLoad={(e) => {
-                    try {
-                      e.currentTarget.track.mode = 'showing';
-                    } catch {
-                      // ignore
-                    }
-                  }}
-                />
-              ))}
-          </video>
+          />
         )}
+
+        {/* Custom WebVTT Subtitle Overlay (synced to absolute movie time, works in Direct Play & HLS seek) */}
+        {!blackoutActive && !blurActive && selectedSub !== 'off' && (() => {
+          const activeLines = subtitleCues
+            .filter((c) => currentTimeSec >= c.start && currentTimeSec < c.end)
+            .map((c) => c.text);
+          if (subLoading) {
+            return (
+              <div className="pointer-events-none absolute inset-x-0 bottom-20 z-10 flex justify-center px-6">
+                <span className="rounded bg-black/70 px-3 py-1 text-xs text-zinc-300">
+                  Loading subtitles…
+                </span>
+              </div>
+            );
+          }
+          if (activeLines.length === 0) return null;
+          return (
+            <div
+              className={`pointer-events-none absolute inset-x-0 z-10 flex justify-center px-6 transition-all duration-150 ${
+                controlsVisible || !playing ? 'bottom-24' : 'bottom-8'
+              }`}
+            >
+              <div className="max-w-3xl whitespace-pre-line rounded-md bg-black/70 px-3.5 py-1.5 text-center text-sm sm:text-base font-medium leading-snug text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]">
+                {activeLines.join('\n')}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* GPU-accelerated Blackout layer */}
         <div
@@ -928,67 +1050,116 @@ export function PlayerPage() {
             </div>
           )}
 
-        {/* Admin Back-to-Back Filtered Scenes Review Bar (Next / Skip / Close) */}
+        {/* Admin Back-to-Back Filtered Scenes Review Bar (Next / Skip / Trim / Save / Close) */}
         {reviewActive && reviewQueue.length > 0 && (
-          <div className="absolute bottom-24 right-4 z-30 flex max-w-[calc(100%-2rem)] flex-wrap items-center gap-2 rounded-xl border border-amber-500/45 bg-zinc-950/90 px-3 py-2 text-xs text-white shadow-2xl backdrop-blur">
-            <div className="min-w-0 pr-1">
-              {reviewDone || !currentReviewSeg ? (
-                <div className="font-semibold text-emerald-400">
-                  All {reviewQueue.length} scene{reviewQueue.length === 1 ? '' : 's'} reviewed
-                </div>
-              ) : (
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
-                    Scene {safeReviewIdx + 1}/{reviewQueue.length}
-                  </span>
-                  <span className="font-semibold truncate max-w-[160px]">
-                    {getSubcategoryLabel(currentReviewSeg.category, currentReviewSeg.subcategory) ||
-                      getCategoryLabel(currentReviewSeg.category)}
-                  </span>
-                  <span className="font-mono text-[11px] text-zinc-400">
-                    {formatTimestamp(currentReviewSeg.start_ms)} – {formatTimestamp(currentReviewSeg.end_ms)}
-                  </span>
-                </div>
-              )}
+          <div className="absolute bottom-24 right-4 z-30 flex max-w-[calc(100%-2rem)] flex-col gap-2 rounded-xl border border-amber-500/45 bg-zinc-950/90 px-3 py-2 text-xs text-white shadow-2xl backdrop-blur">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 pr-1">
+                {reviewDone || !currentReviewSeg ? (
+                  <div className="font-semibold text-emerald-400">
+                    All {reviewQueue.length} scene{reviewQueue.length === 1 ? '' : 's'} reviewed
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
+                      Scene {safeReviewIdx + 1}/{reviewQueue.length}
+                    </span>
+                    <span className="font-semibold truncate max-w-[160px]">
+                      {getSubcategoryLabel(currentReviewSeg.category, currentReviewSeg.subcategory) ||
+                        getCategoryLabel(currentReviewSeg.category)}
+                    </span>
+                    <span className="font-mono text-[11px] text-zinc-400">
+                      {formatTimestamp(currentReviewSeg.start_ms)} – {formatTimestamp(currentReviewSeg.end_ms)}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {!reviewDone && currentReviewSeg && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void jumpToReviewScene(safeReviewIdx + 1)}
+                      title={
+                        safeReviewIdx + 1 < reviewQueue.length
+                          ? 'Jump to the next filtered scene (2s pre-roll)'
+                          : 'Finish reviewing scenes'
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-500"
+                    >
+                      {safeReviewIdx + 1 < reviewQueue.length ? 'Next' : 'Finish'}
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={skipCurrentReviewScene}
+                      title="Skip past this scene and resume normal filtered playback"
+                      className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-amber-400"
+                    >
+                      <SkipForward className="h-3.5 w-3.5" />
+                      Skip
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={closeReviewMode}
+                  title="Close review mode and return to media details"
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Close
+                </button>
+              </div>
             </div>
 
-            <div className="flex items-center gap-1.5">
-              {!reviewDone && currentReviewSeg && (
-                <>
+            {!reviewDone && currentReviewSeg && (
+              <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800 pt-1.5 text-[11px]">
+                <div className="flex items-center gap-1">
+                  <span className="text-zinc-400">Start</span>
                   <button
                     type="button"
-                    onClick={() => void jumpToReviewScene(safeReviewIdx + 1)}
-                    title={
-                      safeReviewIdx + 1 < reviewQueue.length
-                        ? 'Jump to the next filtered scene (2s pre-roll)'
-                        : 'Finish reviewing scenes'
-                    }
-                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-500"
+                    onClick={() => trimCurrentReviewScene('start_ms', -500)}
+                    className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono hover:bg-zinc-800"
                   >
-                    {safeReviewIdx + 1 < reviewQueue.length ? 'Next' : 'Finish'}
-                    <ChevronRight className="h-3.5 w-3.5" />
+                    −0.5s
                   </button>
                   <button
                     type="button"
-                    onClick={skipCurrentReviewScene}
-                    title="Skip past this scene and resume normal filtered playback"
-                    className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-amber-400"
+                    onClick={() => trimCurrentReviewScene('start_ms', 500)}
+                    className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono hover:bg-zinc-800"
                   >
-                    <SkipForward className="h-3.5 w-3.5" />
-                    Skip
+                    +0.5s
                   </button>
-                </>
-              )}
-              <button
-                type="button"
-                onClick={closeReviewMode}
-                title="Close review mode and return to media details"
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 hover:text-white"
-              >
-                <X className="h-3.5 w-3.5" />
-                Close
-              </button>
-            </div>
+                </div>
+                <div className="flex items-center gap-1">
+                  <span className="text-zinc-400">End</span>
+                  <button
+                    type="button"
+                    onClick={() => trimCurrentReviewScene('end_ms', -500)}
+                    className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono hover:bg-zinc-800"
+                  >
+                    −0.5s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => trimCurrentReviewScene('end_ms', 500)}
+                    className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono hover:bg-zinc-800"
+                  >
+                    +0.5s
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void saveReviewManifest()}
+                  className="ml-auto inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 font-medium text-emerald-300 hover:bg-emerald-500/25"
+                >
+                  <Save className="h-3 w-3" />
+                  Save
+                </button>
+              </div>
+            )}
           </div>
         )}
 
