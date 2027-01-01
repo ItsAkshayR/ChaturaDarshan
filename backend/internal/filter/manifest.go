@@ -347,6 +347,7 @@ func (r *JobRunner) DeleteJob(jobID string) error {
 	if status == "queued" || status == "running" {
 		_ = r.CancelJob(jobID)
 	}
+	_, _ = r.db.Exec(`DELETE FROM filter_cache WHERE job_id = ?`, jobID)
 	_, err := r.db.Exec(`DELETE FROM jobs WHERE id = ?`, jobID)
 	return err
 }
@@ -590,19 +591,19 @@ func (r *JobRunner) processJob(jobID string) {
 	// 1. Try Local AI Worker microservice if configured (unless job explicitly requested "none")
 	if workerURL := r.aiWorkerURL(); workerURL != "" && strings.ToLower(engineOverride) != "none" {
 		_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 10, stage = 'Starting AI worker...', updated_at = datetime('now') WHERE id = ?`, jobID)
-		manifest, err := r.callAIWorker(jobCtx, jobID, workerURL, filePath, filterPath, title, fileHash, runtimeMS, terms, engineOverride)
+		manifest, err := r.callAIWorker(jobCtx, jobID, fileID, workerURL, filePath, filterPath, title, fileHash, runtimeMS, terms, engineOverride)
 		if jobCtx.Err() == context.Canceled {
 			return
 		}
 		if err == nil && manifest != nil {
+			eng := NormalizeEngine(engineOverride)
+			if eng == "" {
+				eng = NormalizeEngine(r.aiSetting("ai_engine"))
+			}
+			if eng == "" {
+				eng = "ollama"
+			}
 			if manifest.AnalysisStats == nil {
-				eng := engineOverride
-				if eng == "" {
-					eng = r.aiSetting("ai_engine")
-				}
-				if eng == "" {
-					eng = "ollama"
-				}
 				gs, _ := strconv.Atoi(r.aiSetting("ai_grid_size"))
 				manifest.AnalysisStats = buildManifestStats(eng, gs, time.Since(startedAt).Seconds(), manifest)
 			}
@@ -610,7 +611,7 @@ func (r *JobRunner) processJob(jobID string) {
 				r.failJob(jobID, fileID, fmt.Sprintf("write manifest: %v", err))
 				return
 			}
-			r.completeJob(jobID, fileID, filterPath, manifest)
+			r.completeJob(jobID, fileID, filterPath, eng, manifest)
 			return
 		}
 		log.Printf("ai-worker unavailable (%v); falling back to built-in scanner for %s", err, filePath)
@@ -654,7 +655,7 @@ func (r *JobRunner) processJob(jobID string) {
 		r.failJob(jobID, fileID, fmt.Sprintf("write manifest: %v", err))
 		return
 	}
-	r.completeJob(jobID, fileID, filterPath, manifest)
+	r.completeJob(jobID, fileID, filterPath, "none", manifest)
 }
 
 func (r *JobRunner) aiSetting(key string) string {
@@ -671,7 +672,7 @@ func (r *JobRunner) ollamaOverrides() (string, string, int) {
 	return u, m, interval
 }
 
-func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath, outputPath, title, fileHash string, runtimeMS int64, terms []string, engineOverride string) (*Manifest, error) {
+func (r *JobRunner) callAIWorker(ctx context.Context, jobID, fileID, workerURL, filePath, outputPath, title, fileHash string, runtimeMS int64, terms []string, engineOverride string) (*Manifest, error) {
 	ollamaURL, ollamaModel, sampleInterval := r.ollamaOverrides()
 	gridSize, _ := strconv.Atoi(r.aiSetting("ai_grid_size"))
 	concurrency, _ := strconv.Atoi(r.aiSetting("ai_concurrency"))
@@ -688,6 +689,26 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath
 	effectiveEngine := strings.TrimSpace(engineOverride)
 	if effectiveEngine == "" {
 		effectiveEngine = r.aiSetting("ai_engine")
+	}
+
+	var prefilteredSegments []Segment
+	if NormalizeEngine(effectiveEngine) == "hybrid" {
+		if cachedRaw, cachedRT, _, ok := GetCachedFilter(r.db, fileID, "onnx"); ok {
+			diff := runtimeMS - cachedRT
+			if diff < 0 {
+				diff = -diff
+			}
+			if runtimeMS == 0 || cachedRT == 0 || diff <= 3000 {
+				var cm Manifest
+				if json.Unmarshal([]byte(cachedRaw), &cm) == nil {
+					for _, seg := range cm.Segments {
+						if seg.Category != "sensory_medical" && seg.Category != "profanity_blasphemy" {
+							prefilteredSegments = append(prefilteredSegments, seg)
+						}
+					}
+				}
+			}
+		}
 	}
 
 	payload := map[string]any{
@@ -714,6 +735,7 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath
 		"external_api_url":     r.aiSetting("external_api_url"),
 		"external_api_key":     r.aiSetting("external_api_key"),
 		"external_api_model":   r.aiSetting("external_api_model"),
+		"prefiltered_segments": prefilteredSegments,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -791,7 +813,7 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, workerURL, filePath
 	return &m, nil
 }
 
-func (r *JobRunner) completeJob(jobID, fileID, filterPath string, manifest *Manifest) {
+func (r *JobRunner) completeJob(jobID, fileID, filterPath, engineUsed string, manifest *Manifest) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	statsJSON := ""
 	if manifest != nil && manifest.AnalysisStats != nil {
@@ -801,6 +823,135 @@ func (r *JobRunner) completeJob(jobID, fileID, filterPath string, manifest *Mani
 	}
 	_, _ = r.db.Exec(`UPDATE jobs SET status = 'completed', progress_pct = 100, stage = 'Completed', stats_json = ?, updated_at = datetime('now') WHERE id = ?`, statsJSON, jobID)
 	_, _ = r.db.Exec(`UPDATE media_files SET filter_json_path = ?, filter_status = 'present', filter_updated_at = ? WHERE id = ?`, filterPath, now, fileID)
+	if manifest != nil {
+		SaveFilterCache(r.db, fileID, engineUsed, jobID, manifest)
+	}
+}
+
+// NormalizeEngine normalizes an AI engine name for filter_cache keys.
+func NormalizeEngine(engine string) string {
+	e := strings.ToLower(strings.TrimSpace(engine))
+	switch {
+	case strings.HasPrefix(e, "hybrid"):
+		return "hybrid"
+	case strings.HasPrefix(e, "onnx"):
+		return "onnx"
+	case strings.HasPrefix(e, "ollama"):
+		return "ollama"
+	case strings.HasPrefix(e, "external"):
+		return "external"
+	case strings.HasPrefix(e, "none"):
+		return "none"
+	default:
+		return e
+	}
+}
+
+// ResolveMediaKey returns a stable cache key (TMDB movie/episode ID or file hash) plus runtimeMS and filterPath.
+func ResolveMediaKey(db *sql.DB, fileID string) (mediaKey string, runtimeMS int64, filterPath string) {
+	var (
+		fileHash, itemType, parentID string
+		seasonNum, episodeNum        sql.NullInt64
+		tmdbID                       int64
+	)
+	err := db.QueryRow(`
+		SELECT COALESCE(mf.filter_json_path, ''), COALESCE(mf.file_hash, ''),
+		       mi.type, COALESCE(mi.parent_id, ''), mi.season_num, mi.episode_num,
+		       mi.runtime_ms, COALESCE(tm.tmdb_id, 0)
+		FROM media_files mf
+		JOIN media_items mi ON mi.id = mf.media_item_id
+		LEFT JOIN tmdb_metadata tm ON tm.media_item_id = mi.id
+		WHERE mf.id = ?
+	`, fileID).Scan(&filterPath, &fileHash, &itemType, &parentID, &seasonNum, &episodeNum, &runtimeMS, &tmdbID)
+	if err != nil {
+		return "file:" + fileID, 0, ""
+	}
+	if itemType == "episode" && tmdbID == 0 && parentID != "" {
+		// Check parent (season) and grandparent (series) for tmdb_id
+		var grandParentID string
+		var pTMDB int64
+		if db.QueryRow(`
+			SELECT COALESCE(mi.parent_id, ''), COALESCE(tm.tmdb_id, 0)
+			FROM media_items mi
+			LEFT JOIN tmdb_metadata tm ON tm.media_item_id = mi.id
+			WHERE mi.id = ?
+		`, parentID).Scan(&grandParentID, &pTMDB) == nil {
+			if pTMDB > 0 {
+				tmdbID = pTMDB
+			} else if grandParentID != "" {
+				_ = db.QueryRow(`SELECT COALESCE(tmdb_id, 0) FROM tmdb_metadata WHERE media_item_id = ?`, grandParentID).Scan(&tmdbID)
+			}
+		}
+	}
+	if tmdbID > 0 {
+		if itemType == "episode" && seasonNum.Valid && episodeNum.Valid {
+			return fmt.Sprintf("tmdb:tv:%d:s%d:e%d", tmdbID, seasonNum.Int64, episodeNum.Int64), runtimeMS, filterPath
+		}
+		return fmt.Sprintf("tmdb:%s:%d", itemType, tmdbID), runtimeMS, filterPath
+	}
+	if fileHash != "" {
+		return "hash:" + fileHash, runtimeMS, filterPath
+	}
+	return "file:" + fileID, runtimeMS, filterPath
+}
+
+// SaveFilterCache persists a manifest under (media_key, engine) for instant reuse.
+func SaveFilterCache(db *sql.DB, fileID, engine, jobID string, manifest *Manifest) {
+	eng := NormalizeEngine(engine)
+	if eng == "" || manifest == nil {
+		return
+	}
+	mediaKey, runtimeMS, _ := ResolveMediaKey(db, fileID)
+	if runtimeMS == 0 {
+		runtimeMS = manifest.Media.RuntimeMS
+	}
+	b, err := json.Marshal(manifest)
+	if err != nil {
+		return
+	}
+	_, _ = db.Exec(`
+		INSERT INTO filter_cache (media_key, engine, runtime_ms, manifest_json, job_id, updated_at)
+		VALUES (?, ?, ?, ?, ?, datetime('now'))
+		ON CONFLICT(media_key, engine) DO UPDATE SET
+			runtime_ms = excluded.runtime_ms,
+			manifest_json = excluded.manifest_json,
+			job_id = excluded.job_id,
+			updated_at = datetime('now')
+	`, mediaKey, eng, runtimeMS, string(b), jobID)
+}
+
+// GetCachedFilter looks up a cached manifest for (fileID, engine).
+func GetCachedFilter(db *sql.DB, fileID, engine string) (manifestJSON string, cachedRuntimeMS int64, mediaKey string, ok bool) {
+	eng := NormalizeEngine(engine)
+	if eng == "" {
+		return "", 0, "", false
+	}
+	mediaKey, _, _ = ResolveMediaKey(db, fileID)
+	err := db.QueryRow(`
+		SELECT manifest_json, runtime_ms FROM filter_cache WHERE media_key = ? AND engine = ?
+	`, mediaKey, eng).Scan(&manifestJSON, &cachedRuntimeMS)
+	if err != nil || manifestJSON == "" {
+		return "", 0, mediaKey, false
+	}
+	return manifestJSON, cachedRuntimeMS, mediaKey, true
+}
+
+// ListCachedEngines returns the list of engines with cached manifests for fileID.
+func ListCachedEngines(db *sql.DB, fileID string) []string {
+	mediaKey, _, _ := ResolveMediaKey(db, fileID)
+	rows, err := db.Query(`SELECT engine FROM filter_cache WHERE media_key = ? ORDER BY updated_at DESC`, mediaKey)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var eng string
+		if rows.Scan(&eng) == nil && eng != "" {
+			out = append(out, eng)
+		}
+	}
+	return out
 }
 
 func (r *JobRunner) failJob(jobID, fileID, msg string) {

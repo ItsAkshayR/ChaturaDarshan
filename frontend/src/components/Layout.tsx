@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { Link, Outlet, useLocation } from 'react-router-dom';
-import { Film, Download, Settings, LogOut, Moon, Sun } from 'lucide-react';
+import { Film, Download, Sparkles, Settings, LogOut, Moon, Sun } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuthStore } from '../store/auth';
 
@@ -54,6 +54,10 @@ export function Layout() {
               <Link to="/downloads" className={navClass('/downloads')}>
                 <Download className="h-4 w-4" />
                 Downloads
+              </Link>
+              <Link to="/jobs" className={navClass('/jobs')}>
+                <Sparkles className="h-4 w-4" />
+                Filter Jobs
               </Link>
               <Link to="/settings" className={navClass('/settings')}>
                 <Settings className="h-4 w-4" />

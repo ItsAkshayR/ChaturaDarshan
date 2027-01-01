@@ -1308,12 +1308,13 @@ func (s *Server) handleGetManifest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "media file not found")
 		return
 	}
+	cachedEngines := filter.ListCachedEngines(s.db, fileID)
 	m, err := filter.ReadManifest(filterPath)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "missing", "path": filterPath, "manifest": nil})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "missing", "path": filterPath, "manifest": nil, "cached_engines": cachedEngines})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "present", "path": filterPath, "manifest": m})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "present", "path": filterPath, "manifest": m, "cached_engines": cachedEngines})
 }
 
 func (s *Server) handleSaveManifest(w http.ResponseWriter, r *http.Request) {
@@ -1361,19 +1362,59 @@ func (s *Server) handleSaveManifest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGenerateManifest(w http.ResponseWriter, r *http.Request) {
 	fileID := chi.URLParam(r, "fileId")
 	var req struct {
-		AIEngine string `json:"ai_engine"`
-		Replace  bool   `json:"replace"`
+		AIEngine             string `json:"ai_engine"`
+		Replace              bool   `json:"replace"`
+		Force                bool   `json:"force"`
+		AllowRuntimeMismatch bool   `json:"allow_runtime_mismatch"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	if req.AIEngine != "" || req.Replace {
-		var filterPath string
-		if err := s.db.QueryRowContext(r.Context(), `SELECT COALESCE(filter_json_path, '') FROM media_files WHERE id = ?`, fileID).Scan(&filterPath); err == nil && filterPath != "" {
-			_ = os.Remove(filterPath)
-			_, _ = s.db.ExecContext(r.Context(), `UPDATE media_files SET filter_status = 'missing' WHERE id = ?`, fileID)
+	targetEngine := filter.NormalizeEngine(req.AIEngine)
+	if targetEngine == "" {
+		var defEng string
+		_ = s.db.QueryRowContext(r.Context(), `SELECT value FROM app_settings WHERE key = 'ai_engine'`).Scan(&defEng)
+		targetEngine = filter.NormalizeEngine(defEng)
+		if targetEngine == "" && s.effectiveAIMode() == "none" {
+			targetEngine = "none"
 		}
 	}
 
+	if !req.Force && targetEngine != "" {
+		if cachedJSON, cachedRT, _, ok := filter.GetCachedFilter(s.db, fileID, targetEngine); ok {
+			_, newRT, filterPath := filter.ResolveMediaKey(s.db, fileID)
+			diff := newRT - cachedRT
+			if diff < 0 {
+				diff = -diff
+			}
+			if newRT > 0 && cachedRT > 0 && diff > 3000 && !req.AllowRuntimeMismatch {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"runtime_mismatch":  true,
+					"diff_ms":           diff,
+					"cached_runtime_ms": cachedRT,
+					"new_runtime_ms":    newRT,
+					"error":             fmt.Sprintf("Cached %s filter runtime differs by %ds from this file (possible different cut).", targetEngine, diff/1000),
+				})
+				return
+			}
+			var m filter.Manifest
+			if json.Unmarshal([]byte(cachedJSON), &m) == nil && filterPath != "" {
+				if err := filter.WriteManifest(filterPath, &m); err == nil {
+					_, _ = s.db.ExecContext(r.Context(),
+						`UPDATE media_files SET filter_status = 'present', filter_updated_at = ? WHERE id = ?`,
+						time.Now().UTC().Format(time.RFC3339), fileID,
+					)
+					writeJSON(w, http.StatusOK, map[string]any{
+						"status":   "restored",
+						"cached":   true,
+						"manifest": m,
+					})
+					return
+				}
+			}
+		}
+	}
+
+	// Keep existing .filter.json intact until the new job completes (so canceling never loses the old filter).
 	jobID, err := s.jobs.EnqueueWithEngine(r.Context(), fileID, req.AIEngine)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

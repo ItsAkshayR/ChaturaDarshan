@@ -63,6 +63,8 @@ export function MediaDetailPage() {
   const [nowTick, setNowTick] = useState(Date.now());
   const [showScenes, setShowScenes] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
+  const [cachedEngines, setCachedEngines] = useState<string[]>([]);
+  const [runtimePrompt, setRuntimePrompt] = useState<{ engine: string; message: string } | null>(null);
 
   // Admin PIN modal for unfiltered scene preview
   const [pendingPreviewSeg, setPendingPreviewSeg] = useState<FilterSegment | null>(null);
@@ -140,6 +142,7 @@ export function MediaDetailPage() {
       if (!mountedRef.current) return;
       setManifest(mf.manifest);
       setManifestStatus(mf.status);
+      setCachedEngines(mf.cached_engines || []);
       const running = jobsRes.jobs.find(
         (j) => j.media_file_id === mediaItem.file_id && (j.status === 'queued' || j.status === 'running'),
       );
@@ -173,25 +176,39 @@ export function MediaDetailPage() {
     return Object.entries(map);
   }, [manifest]);
 
-  const onGenerate = async (engineOverride?: string) => {
+  const onGenerate = async (engineOverride?: string, opts?: { force?: boolean; allowRuntimeMismatch?: boolean }) => {
     if (!item) return;
     const eng = engineOverride ?? selectedEngine;
+    setRuntimePrompt(null);
     setGenerating(true);
-    setManifestStatus('missing');
-    setManifest(null);
-    setActiveJob({ id: '', progress_pct: 5, stage: 'Starting filter generation…' });
+    setActiveJob({ id: '', progress_pct: 5, stage: 'Checking cached filters…' });
     try {
       const res = await api.generateManifest(item.file_id, {
         ai_engine: eng && eng !== 'default' ? eng : undefined,
         replace: true,
+        force: opts?.force,
+        allow_runtime_mismatch: opts?.allowRuntimeMismatch,
       });
-      const jobId = res.job_id;
+      if (res.status === 'restored' && res.manifest) {
+        setManifest(res.manifest);
+        setManifestStatus('present');
+        setActiveJob(null);
+        setGenerating(false);
+        addToast('Loaded cached filter manifest instantly!', 'success');
+        return;
+      }
+      const jobId = res.job_id || '';
       setActiveJob({ id: jobId, progress_pct: 5, stage: 'Queued…' });
       startPollingJob(jobId);
     } catch (err) {
       setActiveJob(null);
       setGenerating(false);
-      addToast(err instanceof Error ? err.message : 'Failed to start filter generation', 'error');
+      const msg = err instanceof Error ? err.message : 'Failed to start filter generation';
+      if (msg.toLowerCase().includes('runtime differs')) {
+        setRuntimePrompt({ engine: eng, message: msg });
+        return;
+      }
+      addToast(msg, 'error');
     }
   };
 
@@ -397,7 +414,7 @@ export function MediaDetailPage() {
                 );
               })()}
 
-              {/* Pre-Playback AI Engine Picker + Generate/Replace */}
+              {/* Pre-Playback AI Engine Picker + Generate/Switch */}
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   value={selectedEngine}
@@ -407,11 +424,11 @@ export function MediaDetailPage() {
                   className="rounded-xl border border-zinc-300 bg-white px-3 py-3 text-xs font-medium dark:border-zinc-700 dark:bg-zinc-900 disabled:opacity-50"
                 >
                   <option value="default">AI Engine: Default (Server Setting)</option>
-                  <option value="onnx">Fast CPU (ONNX CLIP)</option>
-                  <option value="hybrid">Hybrid (ONNX + VLM Grid)</option>
-                  <option value="ollama">Local VLM (Ollama)</option>
-                  <option value="external">External Vision API</option>
-                  <option value="none">No AI (Subtitles + Flash Only)</option>
+                  <option value="onnx">Fast CPU (ONNX CLIP){cachedEngines.includes('onnx') ? ' ✓ Cached' : ''}</option>
+                  <option value="hybrid">Hybrid (ONNX + VLM Grid){cachedEngines.includes('hybrid') ? ' ✓ Cached' : ''}</option>
+                  <option value="ollama">Local VLM (Ollama){cachedEngines.includes('ollama') ? ' ✓ Cached' : ''}</option>
+                  <option value="external">External Vision API{cachedEngines.includes('external') ? ' ✓ Cached' : ''}</option>
+                  <option value="none">No AI (Subtitles + Flash Only){cachedEngines.includes('none') ? ' ✓ Cached' : ''}</option>
                 </select>
                 <button
                   onClick={() => void onGenerate()}
@@ -421,10 +438,22 @@ export function MediaDetailPage() {
                   <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
                   {generating
                     ? 'Analyzing…'
+                    : cachedEngines.includes(selectedEngine)
+                    ? 'Use Cached Filter'
                     : manifestStatus === 'present'
                     ? 'Replace & Re-Analyze'
                     : 'Generate .filter.json'}
                 </button>
+                {cachedEngines.includes(selectedEngine) && !generating && (
+                  <button
+                    onClick={() => void onGenerate(selectedEngine, { force: true })}
+                    title="Ignore cached filter and re-run AI analysis from scratch"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-3 py-3 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Force Re-Analyze
+                  </button>
+                )}
               </div>
 
               {!item.poster_url && (
@@ -437,6 +466,28 @@ export function MediaDetailPage() {
                 </button>
               )}
             </div>
+
+            {runtimePrompt && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300">
+                <span>{runtimePrompt.message}</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void onGenerate(runtimePrompt.engine, { allowRuntimeMismatch: true })}
+                    className="rounded-lg border border-amber-500/50 bg-amber-500/20 px-3 py-1.5 font-medium hover:bg-amber-500/30"
+                  >
+                    Reuse Anyway
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void onGenerate(runtimePrompt.engine, { force: true })}
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500"
+                  >
+                    Re-Analyze
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Live Loading Bar while regenerating filter */}
             {generating && activeJob && (

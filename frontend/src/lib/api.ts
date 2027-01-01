@@ -297,7 +297,7 @@ export const api = {
       body: JSON.stringify({ rules }),
     }),
   getManifest: (fileId: string) =>
-    request<{ status: 'present' | 'missing'; path: string; manifest: FilterManifest | null }>(
+    request<{ status: 'present' | 'missing'; path: string; manifest: FilterManifest | null; cached_engines?: string[] }>(
       `/api/filters/media/${fileId}`,
     ),
   saveManifest: (fileId: string, manifest: FilterManifest) =>
@@ -305,11 +305,17 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(manifest),
     }),
-  generateManifest: (fileId: string, opts?: { ai_engine?: string; replace?: boolean }) =>
-    request<{ job_id: string; status: string }>(`/api/filters/media/${fileId}/generate`, {
-      method: 'POST',
-      body: opts ? JSON.stringify(opts) : undefined,
-    }),
+  generateManifest: (
+    fileId: string,
+    opts?: { ai_engine?: string; replace?: boolean; force?: boolean; allow_runtime_mismatch?: boolean },
+  ) =>
+    request<{ job_id?: string; status: string; cached?: boolean; manifest?: FilterManifest }>(
+      `/api/filters/media/${fileId}/generate`,
+      {
+        method: 'POST',
+        body: opts ? JSON.stringify(opts) : undefined,
+      },
+    ),
   recheckSegment: (fileId: string, segId: string) =>
     request<{
       ai_used: boolean;

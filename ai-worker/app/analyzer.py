@@ -432,6 +432,68 @@ def _extract_candidate_frames(
     return frames, pts_times
 
 
+def _extract_window_frames(
+    video_path: str,
+    tmp_dir: str,
+    prefiltered_segments: list[dict[str, Any]],
+    interval_sec: int,
+    job_id: str = "",
+    extract_concurrency: int = 2,
+) -> tuple[list[Path], list[float]]:
+    """Extracts frames only around pre-flagged ONNX windows (skipping full-video scan)."""
+    raw_windows: list[tuple[float, float]] = []
+    for seg in prefiltered_segments:
+        s_ms = max(0, int(seg.get("start_ms", 0)) - 2000)
+        e_ms = max(s_ms + 1000, int(seg.get("end_ms", s_ms + 2000)) + 2000)
+        raw_windows.append((s_ms / 1000.0, e_ms / 1000.0))
+    if not raw_windows:
+        return [], []
+    raw_windows.sort()
+    merged: list[list[float]] = [[raw_windows[0][0], raw_windows[0][1]]]
+    for s, e in raw_windows[1:]:
+        if s <= merged[-1][1] + 2.0:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+
+    set_job_progress(job_id, 24.0, f"Reusing {len(merged)} ONNX window(s) (skipping full scan)...")
+    n_workers = max(1, min(int(extract_concurrency), len(merged), 8))
+
+    def _run_win(idx: int, start_s: float, end_s: float) -> list[tuple[float, Path]]:
+        if is_job_canceled(job_id):
+            return []
+        dur_s = max(1.0, end_s - start_s)
+        prefix = f"win{idx:04d}_"
+        out_pat = os.path.join(tmp_dir, f"{prefix}%05d.jpg")
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}",
+            "-i", video_path,
+            "-vf", f"fps=1/{max(1, interval_sec)},scale=384:-1",
+            "-q:v", "6",
+            out_pat,
+        ]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
+        files = sorted(Path(tmp_dir).glob(f"{prefix}*.jpg"))
+        return [(start_s + i * max(1, interval_sec), fp) for i, fp in enumerate(files)]
+
+    all_pairs: list[tuple[float, Path]] = []
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        futs = [pool.submit(_run_win, i, w[0], w[1]) for i, w in enumerate(merged)]
+        done = 0
+        for fut in as_completed(futs):
+            done += 1
+            pct = 24.0 + (done / max(1, len(merged))) * 34.0
+            set_job_progress(job_id, pct, f"Extracting ONNX windows ({done}/{len(merged)})...")
+            try:
+                all_pairs.extend(fut.result())
+            except Exception:
+                continue
+
+    all_pairs.sort(key=lambda pair: (pair[0], str(pair[1])))
+    return [p[1] for p in all_pairs], [p[0] for p in all_pairs]
+
+
 def _build_grid_image_b64(batch_frames: list[Path], grid_size: int) -> str:
     if grid_size <= 1 or len(batch_frames) <= 1:
         return base64.b64encode(batch_frames[0].read_bytes()).decode("ascii")
@@ -593,6 +655,7 @@ def classify_visual_frames(
     ollama_concurrency: int = 0,
     api_concurrency: int = 0,
     extract_concurrency: int = 2,
+    prefiltered_segments: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     grid_size = max(1, min(10, int(grid_size)))
     concurrency = max(1, min(8, int(concurrency)))
@@ -624,16 +687,25 @@ def classify_visual_frames(
 
     segments: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="cd-ai-") as tmp:
-        frames, pts_times = _extract_candidate_frames(
-            video_path, tmp, interval_sec, scene_threshold,
-            job_id=job_id, runtime_ms=runtime_ms, extract_concurrency=extract_concurrency,
-        )
-        total_frames = max(1, len(frames))
-        set_job_progress(job_id, 36.0, f"Extracted {len(frames)} frames")
+        reuse_onnx = ai_engine == "hybrid" and bool(prefiltered_segments)
+        if reuse_onnx:
+            frames, pts_times = _extract_window_frames(
+                video_path, tmp, prefiltered_segments or [], interval_sec,
+                job_id=job_id, extract_concurrency=extract_concurrency,
+            )
+            total_frames = max(1, len(frames))
+            set_job_progress(job_id, 60.0, f"Reusing ONNX windows ({len(frames)} frames) for VLM...")
+        else:
+            frames, pts_times = _extract_candidate_frames(
+                video_path, tmp, interval_sec, scene_threshold,
+                job_id=job_id, runtime_ms=runtime_ms, extract_concurrency=extract_concurrency,
+            )
+            total_frames = max(1, len(frames))
+            set_job_progress(job_id, 36.0, f"Extracted {len(frames)} frames")
 
         candidate_indices: list[int] = list(range(len(frames)))
 
-        if ai_engine in ("onnx", "hybrid"):
+        if ai_engine in ("onnx", "hybrid") and not reuse_onnx:
             ensure_onnx_loaded(progress_cb=lambda msg: set_job_progress(job_id, 36.2, msg))
             prefilter_thresh = max(0.35, min_confidence - 0.25)
             suspicious_indices: list[int] = []
@@ -824,6 +896,7 @@ def analyze_video(
     external_api_url: str = "",
     external_api_key: str = "",
     external_api_model: str = "",
+    prefiltered_segments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     flash_thresh = flash_threshold if flash_threshold > 0 else float(os.getenv("FLASH_DELTA_THRESHOLD", "45"))
@@ -884,6 +957,7 @@ def analyze_video(
                     ollama_concurrency=eff_ollama,
                     api_concurrency=eff_api,
                     extract_concurrency=eff_extract,
+                    prefiltered_segments=prefiltered_segments,
                 )
             )
 

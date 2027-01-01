@@ -9,6 +9,7 @@ import { ToastContainer } from './components/ToastContainer';
 import { LibraryPage } from './pages/LibraryPage';
 import { MediaDetailPage } from './pages/MediaDetailPage';
 import { DownloadsPage } from './pages/DownloadsPage';
+import { JobsPage } from './pages/JobsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { PlayerPage } from './pages/PlayerPage';
 
@@ -67,6 +68,7 @@ export function App() {
           <Route path="/" element={<LibraryPage />} />
           <Route path="/media/:id" element={<MediaDetailPage />} />
           <Route path="/downloads" element={<DownloadsPage />} />
+          <Route path="/jobs" element={<JobsPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/play/:id" element={<PlayerPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />

@@ -185,12 +185,23 @@ CREATE TABLE IF NOT EXISTS torrents (
 	updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS filter_cache (
+	media_key TEXT NOT NULL,
+	engine TEXT NOT NULL,
+	runtime_ms INTEGER NOT NULL DEFAULT 0,
+	manifest_json TEXT NOT NULL,
+	job_id TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+	PRIMARY KEY (media_key, engine)
+);
+
 CREATE INDEX IF NOT EXISTS idx_media_items_library ON media_items(library_id);
 CREATE INDEX IF NOT EXISTS idx_media_files_item ON media_files(media_item_id);
 CREATE INDEX IF NOT EXISTS idx_media_files_folder ON media_files(folder_path);
 CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
 CREATE INDEX IF NOT EXISTS idx_trusted_devices_token ON trusted_devices(device_token_hash);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+CREATE INDEX IF NOT EXISTS idx_filter_cache_job ON filter_cache(job_id);
 
 INSERT OR IGNORE INTO app_settings (key, value) VALUES ('torrent_seeding_policy', 'until_complete');
 INSERT OR IGNORE INTO app_settings (key, value) VALUES ('tmdb_api_key', '');
