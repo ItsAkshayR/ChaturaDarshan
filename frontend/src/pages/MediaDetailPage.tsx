@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -62,6 +62,7 @@ export function MediaDetailPage() {
   const [error, setError] = useState('');
   const [nowTick, setNowTick] = useState(Date.now());
   const [showScenes, setShowScenes] = useState(false);
+  const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
 
   // Admin PIN modal for unfiltered scene preview
   const [pendingPreviewSeg, setPendingPreviewSeg] = useState<FilterSegment | null>(null);
@@ -73,21 +74,84 @@ export function MediaDetailPage() {
   const [recheckingSegId, setRecheckingSegId] = useState<string | null>(null);
   const [dismissableSegIds, setDismissableSegIds] = useState<Record<string, boolean>>({});
 
+  const pollTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+      }
+    };
+  }, []);
+
+  const startPollingJob = (jobId: string) => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+    }
+    const poll = async () => {
+      if (!mountedRef.current) return;
+      try {
+        const { jobs } = await api.listJobs();
+        if (!mountedRef.current) return;
+        const job = jobs.find((j) => j.id === jobId);
+        if (job) {
+          setActiveJob({ id: job.id, progress_pct: job.progress_pct, stage: job.stage });
+          if (job.status === 'completed') {
+            setActiveJob(null);
+            await load();
+            setGenerating(false);
+            addToast('Filter manifest ready!', 'success');
+            return;
+          }
+          if (job.status === 'failed' || job.status === 'canceled') {
+            setActiveJob(null);
+            await load();
+            setGenerating(false);
+            addToast(job.error_msg || `Filter job ${job.status}`, 'error');
+            return;
+          }
+        }
+      } catch {
+        // keep polling
+      }
+      if (mountedRef.current) {
+        pollTimerRef.current = window.setTimeout(() => void poll(), 1500);
+      }
+    };
+    pollTimerRef.current = window.setTimeout(() => void poll(), 1000);
+  };
+
   const load = async () => {
     if (!id) return;
     setLoading(true);
     setError('');
     try {
       const [{ item: mediaItem }, prefs] = await Promise.all([api.getMedia(id), api.getFilterPrefs()]);
+      if (!mountedRef.current) return;
       setItem(mediaItem);
       setRules(prefs.rules || {});
-      const mf = await api.getManifest(mediaItem.file_id);
+      const [mf, jobsRes] = await Promise.all([
+        api.getManifest(mediaItem.file_id),
+        api.listJobs().catch(() => ({ jobs: [] })),
+      ]);
+      if (!mountedRef.current) return;
       setManifest(mf.manifest);
       setManifestStatus(mf.status);
+      const running = jobsRes.jobs.find(
+        (j) => j.media_file_id === mediaItem.file_id && (j.status === 'queued' || j.status === 'running'),
+      );
+      if (running) {
+        setGenerating(true);
+        setActiveJob({ id: running.id, progress_pct: running.progress_pct, stage: running.stage });
+        startPollingJob(running.id);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load media details');
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   };
 
@@ -123,34 +187,7 @@ export function MediaDetailPage() {
       });
       const jobId = res.job_id;
       setActiveJob({ id: jobId, progress_pct: 5, stage: 'Queued…' });
-
-      const poll = async () => {
-        try {
-          const { jobs } = await api.listJobs();
-          const job = jobs.find((j) => j.id === jobId);
-          if (job) {
-            setActiveJob({ id: job.id, progress_pct: job.progress_pct, stage: job.stage });
-            if (job.status === 'completed') {
-              setActiveJob(null);
-              await load();
-              setGenerating(false);
-              addToast('Filter manifest ready!', 'success');
-              return;
-            }
-            if (job.status === 'failed' || job.status === 'canceled') {
-              setActiveJob(null);
-              await load();
-              setGenerating(false);
-              addToast(job.error_msg || `Filter job ${job.status}`, 'error');
-              return;
-            }
-          }
-        } catch {
-          // keep polling
-        }
-        window.setTimeout(() => void poll(), 1500);
-      };
-      window.setTimeout(() => void poll(), 1000);
+      startPollingJob(jobId);
     } catch (err) {
       setActiveJob(null);
       setGenerating(false);
@@ -431,6 +468,18 @@ export function MediaDetailPage() {
                       Engine: {manifest.analysis_stats.engine}
                     </span>
                   )}
+                  {manifest?.analysis_stats?.duration_sec && manifest.analysis_stats.duration_sec > 0 && (
+                    <span className="rounded-full bg-indigo-500/15 px-2 py-0.5 text-[11px] text-indigo-300">
+                      Time taken:{' '}
+                      {(() => {
+                        const sec = Math.round(manifest.analysis_stats.duration_sec);
+                        const h = Math.floor(sec / 3600);
+                        const m = Math.floor((sec % 3600) / 60);
+                        const s = sec % 60;
+                        return h > 0 ? `${h}h ${m}m` : m > 0 ? `${m}m ${s}s` : `${s}s`;
+                      })()}
+                    </span>
+                  )}
                 </span>
               ) : !generating ? (
                 <span className="inline-flex items-center gap-1.5 text-amber-500">
@@ -470,13 +519,30 @@ export function MediaDetailPage() {
           <>
             {categorySummary.length > 0 && (
               <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSelectedCategory(null)}
+                  className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+                    selectedCategory === null
+                      ? 'border-indigo-500 bg-indigo-500/20 text-indigo-300'
+                      : 'border-zinc-300 bg-zinc-100 hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-950 dark:hover:bg-zinc-800'
+                  }`}
+                >
+                  All ({manifest?.segments.length ?? 0})
+                </button>
                 {categorySummary.map(([catId, count]) => (
-                  <span
+                  <button
                     key={catId}
-                    className="rounded-full border border-zinc-300 bg-zinc-100 px-3 py-1 text-xs font-medium dark:border-zinc-700 dark:bg-zinc-950"
+                    type="button"
+                    onClick={() => setSelectedCategory((prev) => (prev === catId ? null : catId))}
+                    className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+                      selectedCategory === catId
+                        ? 'border-indigo-500 bg-indigo-500/20 text-indigo-300'
+                        : 'border-zinc-300 bg-zinc-100 hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-950 dark:hover:bg-zinc-800'
+                    }`}
                   >
                     {getCategoryLabel(catId)} ({count})
-                  </span>
+                  </button>
                 ))}
               </div>
             )}
@@ -489,7 +555,9 @@ export function MediaDetailPage() {
                     : 'No .filter.json manifest yet. Click "Generate .filter.json" above.'}
                 </div>
               ) : (
-                manifest.segments.map((seg) => {
+                manifest.segments
+                  .filter((seg) => !selectedCategory || seg.category === selectedCategory)
+                  .map((seg) => {
                   const act = resolveAction(rules, seg.category, seg.subcategory);
                   const sub = getSubcategoryLabel(seg.category, seg.subcategory);
                   const preRollSec = Math.max(0, Math.floor(seg.start_ms / 1000) - 5);

@@ -21,7 +21,7 @@ func Open(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	conn.SetMaxOpenConns(1)
+	conn.SetMaxOpenConns(4)
 
 	if err := conn.Ping(); err != nil {
 		_ = conn.Close()
@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 	stage TEXT NOT NULL DEFAULT '',
 	stats_json TEXT NOT NULL DEFAULT '',
 	error_msg TEXT NOT NULL DEFAULT '',
+	started_at TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL DEFAULT (datetime('now')),
 	updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -249,5 +250,6 @@ INSERT OR IGNORE INTO app_settings (key, value) VALUES ('ai_sample_interval_sec'
 	}
 	_, _ = conn.Exec(`ALTER TABLE jobs ADD COLUMN stage TEXT NOT NULL DEFAULT ''`)
 	_, _ = conn.Exec(`ALTER TABLE jobs ADD COLUMN stats_json TEXT NOT NULL DEFAULT ''`)
+	_, _ = conn.Exec(`ALTER TABLE jobs ADD COLUMN started_at TEXT NOT NULL DEFAULT ''`)
 	return nil
 }

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -49,13 +50,15 @@ type AuthUser struct {
 
 // Server wires HTTP handlers to SQLite, streaming, filters, TMDB, and torrents.
 type Server struct {
-	cfg      config.Config
-	db       *sql.DB
-	streams  *stream.Manager
-	jobs     *filter.JobRunner
-	tmdb     *tmdb.Client
-	torrents *torrent.Manager
-	spa      http.Handler
+	cfg          config.Config
+	db           *sql.DB
+	streams      *stream.Manager
+	jobs         *filter.JobRunner
+	tmdb         *tmdb.Client
+	torrents     *torrent.Manager
+	spa          http.Handler
+	authMu       sync.Mutex
+	authFailures map[string][]time.Time
 }
 
 // NewServer constructs a configured API server.
@@ -69,13 +72,14 @@ func NewServer(
 	spa http.Handler,
 ) *Server {
 	return &Server{
-		cfg:      cfg,
-		db:       conn,
-		streams:  streams,
-		jobs:     jobs,
-		tmdb:     tmdbClient,
-		torrents: torrents,
-		spa:      spa,
+		cfg:          cfg,
+		db:           conn,
+		streams:      streams,
+		jobs:         jobs,
+		tmdb:         tmdbClient,
+		torrents:     torrents,
+		spa:          spa,
+		authFailures: make(map[string][]time.Time),
 	}
 }
 
@@ -153,11 +157,11 @@ func (s *Server) Router() http.Handler {
 
 			// Torrents
 			priv.Get("/torrents", s.handleListTorrents)
-			priv.Post("/torrents/magnet", s.handleAddMagnet)
-			priv.Post("/torrents/upload", s.handleUploadTorrent)
-			priv.Post("/torrents/{hash}/pause", s.handlePauseTorrent)
-			priv.Post("/torrents/{hash}/resume", s.handleResumeTorrent)
-			priv.Delete("/torrents/{hash}", s.handleRemoveTorrent)
+			priv.Post("/torrents/magnet", s.requireAdmin(s.handleAddMagnet))
+			priv.Post("/torrents/upload", s.requireAdmin(s.handleUploadTorrent))
+			priv.Post("/torrents/{hash}/pause", s.requireAdmin(s.handlePauseTorrent))
+			priv.Post("/torrents/{hash}/resume", s.requireAdmin(s.handleResumeTorrent))
+			priv.Delete("/torrents/{hash}", s.requireAdmin(s.handleRemoveTorrent))
 
 			// Streaming
 			priv.Post("/stream/{fileId}/start", s.handleStartStream)
@@ -455,7 +459,51 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) authRateKey(r *http.Request, scope string) string {
+	ip := strings.TrimSpace(r.RemoteAddr)
+	if idx := strings.LastIndex(ip, ":"); idx > 0 {
+		ip = ip[:idx]
+	}
+	return scope + ":" + ip
+}
+
+func (s *Server) isAuthRateLimited(key string) bool {
+	cutoff := time.Now().Add(-60 * time.Second)
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	recent := s.authFailures[key][:0]
+	for _, ts := range s.authFailures[key] {
+		if ts.After(cutoff) {
+			recent = append(recent, ts)
+		}
+	}
+	if len(recent) == 0 {
+		delete(s.authFailures, key)
+		return false
+	}
+	s.authFailures[key] = recent
+	return len(recent) >= 5
+}
+
+func (s *Server) recordAuthFailure(key string) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	s.authFailures[key] = append(s.authFailures[key], time.Now())
+}
+
+func (s *Server) clearAuthFailures(key string) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	delete(s.authFailures, key)
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	rateKey := s.authRateKey(r, "login")
+	if s.isAuthRateLimited(rateKey) {
+		writeErr(w, http.StatusTooManyRequests, "too many failed login attempts; please wait 1 minute")
+		return
+	}
+
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -474,9 +522,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		strings.TrimSpace(req.Username),
 	).Scan(&u.ID, &u.Username, &pwHash, &pinHash, &u.Role, &onboarded, &u.Theme)
 	if err != nil || !auth.VerifySecret(req.Password, pwHash) {
+		s.recordAuthFailure(rateKey)
 		writeErr(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
+	s.clearAuthFailures(rateKey)
 	u.OnboardingCompleted = onboarded == 1
 	u.HasPIN = pinHash.Valid && pinHash.String != ""
 
@@ -488,6 +538,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePINLogin(w http.ResponseWriter, r *http.Request) {
+	rateKey := s.authRateKey(r, "pin_login")
+	if s.isAuthRateLimited(rateKey) {
+		writeErr(w, http.StatusTooManyRequests, "too many failed PIN attempts; please wait 1 minute")
+		return
+	}
+
 	deviceCookie, err := r.Cookie(deviceCookieName)
 	if err != nil || deviceCookie.Value == "" {
 		writeErr(w, http.StatusUnauthorized, "device not trusted; sign in with username and password first")
@@ -514,9 +570,11 @@ func (s *Server) handlePINLogin(w http.ResponseWriter, r *http.Request) {
 		WHERE td.device_token_hash = ? AND td.expires_at > datetime('now') AND u.username = ?
 	`, devHash, strings.TrimSpace(req.Username)).Scan(&u.ID, &u.Username, &pinHash, &u.Role, &onboarded, &u.Theme)
 	if err != nil || !pinHash.Valid || !auth.VerifySecret(req.PIN, pinHash.String) {
+		s.recordAuthFailure(rateKey)
 		writeErr(w, http.StatusUnauthorized, "invalid PIN or untrusted device")
 		return
 	}
+	s.clearAuthFailures(rateKey)
 
 	u.OnboardingCompleted = onboarded == 1
 	u.HasPIN = true
@@ -594,6 +652,12 @@ func (s *Server) handleSetPIN(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleVerifyAdminPIN(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
+	rateKey := s.authRateKey(r, "verify_pin:"+u.ID)
+	if s.isAuthRateLimited(rateKey) {
+		writeErr(w, http.StatusTooManyRequests, "too many failed verification attempts; please wait 1 minute")
+		return
+	}
+
 	var req struct {
 		PIN      string `json:"pin"`
 		Password string `json:"password"`
@@ -610,16 +674,20 @@ func (s *Server) handleVerifyAdminPIN(w http.ResponseWriter, r *http.Request) {
 	}
 	if pinHash.Valid && pinHash.String != "" {
 		if req.PIN == "" || !auth.VerifySecret(req.PIN, pinHash.String) {
+			s.recordAuthFailure(rateKey)
 			writeErr(w, http.StatusUnauthorized, "invalid PIN")
 			return
 		}
+		s.clearAuthFailures(rateKey)
 		writeJSON(w, http.StatusOK, map[string]bool{"verified": true})
 		return
 	}
 	if req.Password == "" || !auth.VerifySecret(req.Password, pwHash) {
+		s.recordAuthFailure(rateKey)
 		writeErr(w, http.StatusUnauthorized, "invalid password")
 		return
 	}
+	s.clearAuthFailures(rateKey)
 	writeJSON(w, http.StatusOK, map[string]bool{"verified": true})
 }
 
@@ -719,6 +787,9 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	isAdmin := u != nil && u.Role == "admin"
+
 	rows, err := s.db.QueryContext(r.Context(), `SELECT key, value FROM app_settings`)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "database error")
@@ -729,7 +800,13 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var k, v string
 		if err := rows.Scan(&k, &v); err == nil {
-			if k == "external_api_key" && v != "" {
+			if !isAdmin {
+				if k == "torrent_seeding_policy" || k == "ai_engine" || k == "ollama_model" || k == "ai_mode" {
+					settings[k] = v
+				}
+				continue
+			}
+			if (k == "external_api_key" || k == "tmdb_api_key") && v != "" {
 				settings[k] = "***"
 			} else {
 				settings[k] = v
@@ -746,7 +823,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for k, v := range req {
-		if k == "external_api_key" && strings.TrimSpace(v) == "***" {
+		if (k == "external_api_key" || k == "tmdb_api_key") && strings.TrimSpace(v) == "***" {
 			continue
 		}
 		if k == "torrent_seeding_policy" && v != "off" && v != "until_complete" && v != "always" {
@@ -1429,7 +1506,7 @@ func (s *Server) handleDeleteWordlist(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.QueryContext(r.Context(), `
-		SELECT j.id, j.type, COALESCE(j.media_file_id, ''), j.status, j.progress_pct, COALESCE(j.stage, ''), COALESCE(j.stats_json, ''), j.error_msg, j.updated_at, COALESCE(mi.title, '')
+		SELECT j.id, j.type, COALESCE(j.media_file_id, ''), j.status, j.progress_pct, COALESCE(j.stage, ''), COALESCE(j.stats_json, ''), j.error_msg, COALESCE(j.started_at, ''), j.updated_at, COALESCE(mi.title, '')
 		FROM jobs j
 		LEFT JOIN media_files mf ON mf.id = j.media_file_id
 		LEFT JOIN media_items mi ON mi.id = mf.media_item_id
@@ -1451,13 +1528,14 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		Stage       string                `json:"stage"`
 		Stats       *filter.AnalysisStats `json:"stats,omitempty"`
 		ErrorMsg    string                `json:"error_msg"`
+		StartedAt   string                `json:"started_at"`
 		UpdatedAt   string                `json:"updated_at"`
 	}
 	out := []jobRow{}
 	for rows.Next() {
 		var jr jobRow
 		var statsRaw string
-		if err := rows.Scan(&jr.ID, &jr.Type, &jr.MediaFileID, &jr.Status, &jr.ProgressPct, &jr.Stage, &statsRaw, &jr.ErrorMsg, &jr.UpdatedAt, &jr.Title); err == nil {
+		if err := rows.Scan(&jr.ID, &jr.Type, &jr.MediaFileID, &jr.Status, &jr.ProgressPct, &jr.Stage, &statsRaw, &jr.ErrorMsg, &jr.StartedAt, &jr.UpdatedAt, &jr.Title); err == nil {
 			if statsRaw != "" {
 				var st filter.AnalysisStats
 				if json.Unmarshal([]byte(statsRaw), &st) == nil {

@@ -355,10 +355,13 @@ def _extract_candidate_frames(
 
     def _stage_text() -> str:
         w_tag = f", {n_workers}x" if n_workers > 1 else ""
-        if est_total > 0:
-            denom = max(est_total, extracted_count)
-            return f"Extracting key frames ({extracted_count}/~{denom}{w_tag})..."
-        return f"Extracting key frames ({extracted_count}{w_tag})..."
+        if total_sec > 0:
+            done_sec = min(total_sec, sum(worker_pts.values()))
+            scan_pct = min(99, int((done_sec / total_sec) * 100))
+            if scene_threshold <= 0 and est_total > 0 and extracted_count <= est_total:
+                return f"Extracting key frames ({extracted_count}/~{est_total}{w_tag})..."
+            return f"Extracting key frames ({extracted_count} frames · {scan_pct}% scanned{w_tag})..."
+        return f"Extracting key frames ({extracted_count} frames{w_tag})..."
 
     set_job_progress(job_id, 22.0, _stage_text())
 
@@ -392,9 +395,9 @@ def _extract_candidate_frames(
                     local_pts.append(abs_t)
                     with lock:
                         extracted_count += 1
-                        worker_pts[w_idx] = rel_t
+                        worker_pts[w_idx] = min(rel_t, dur_s) if n_workers > 1 else rel_t
                         if total_sec > 0:
-                            done_sec = sum(worker_pts.values())
+                            done_sec = min(total_sec, sum(worker_pts.values()))
                             pct = 22.0 + min(1.0, done_sec / total_sec) * 14.0
                             set_job_progress(job_id, pct, _stage_text())
         proc.wait(timeout=30)
@@ -852,15 +855,17 @@ def analyze_video(
             engine = "none"
 
     try:
-        set_job_progress(job_id, 11.0, "Running flash, subtitle & AI scans in parallel...")
+        set_job_progress(job_id, 11.0, "Scanning flashing lights & subtitles...")
         segments: list[dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             f_flash = pool.submit(detect_flashing_lights, video_path, flash_thresh, job_id, runtime_ms, eff_extract)
             f_subs = pool.submit(scan_sidecar_subtitles, video_path, wordlist)
-            f_vis = None
-            if engine in ("onnx", "hybrid", "ollama", "external"):
-                f_vis = pool.submit(
-                    classify_visual_frames,
+            segments.extend(f_flash.result())
+            segments.extend(f_subs.result())
+
+        if engine in ("onnx", "hybrid", "ollama", "external") and not is_job_canceled(job_id):
+            segments.extend(
+                classify_visual_frames(
                     video_path=video_path,
                     ai_engine=engine,
                     ollama_url=effective_url,
@@ -880,10 +885,7 @@ def analyze_video(
                     api_concurrency=eff_api,
                     extract_concurrency=eff_extract,
                 )
-            segments.extend(f_flash.result())
-            segments.extend(f_subs.result())
-            if f_vis is not None:
-                segments.extend(f_vis.result())
+            )
 
         set_job_progress(job_id, 98.0, "Merging & finalizing manifest...")
         segments = merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))

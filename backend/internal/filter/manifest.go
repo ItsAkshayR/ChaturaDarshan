@@ -553,7 +553,7 @@ func (r *JobRunner) processJob(jobID string) {
 	}()
 
 	startedAt := time.Now()
-	_, _ = r.db.Exec(`UPDATE jobs SET status = 'running', progress_pct = 5, stage = 'Preparing media...', updated_at = datetime('now') WHERE id = ?`, jobID)
+	_, _ = r.db.Exec(`UPDATE jobs SET status = 'running', progress_pct = 5, stage = 'Preparing media...', started_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`, jobID)
 	_, _ = r.db.Exec(`UPDATE media_files SET filter_status = 'analyzing' WHERE id = ?`, fileID)
 
 	var (

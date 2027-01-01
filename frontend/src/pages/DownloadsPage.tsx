@@ -281,10 +281,34 @@ export function DownloadsPage() {
             <div className="p-4 text-xs text-zinc-500">No filter analysis jobs queued yet.</div>
           ) : (
             jobs.map((j) => {
+              const pctNum = Number(j.progress_pct || 0);
               const pctText =
                 j.status === 'completed'
                   ? '100%'
-                  : `${Number(j.progress_pct || 0).toFixed(j.status === 'running' ? 2 : 0)}%`;
+                  : `${pctNum.toFixed(j.status === 'running' ? 2 : 0)}%`;
+              let etaText = '';
+              if (j.status === 'running' && j.started_at && pctNum > 5 && pctNum < 99.5) {
+                const iso = j.started_at.includes('T') ? j.started_at : `${j.started_at.replace(' ', 'T')}Z`;
+                const startMs = Date.parse(iso);
+                if (Number.isFinite(startMs)) {
+                  const elapsedSec = Math.max(1, (Date.now() - startMs) / 1000);
+                  const remSec = Math.round((elapsedSec * (100 - pctNum)) / pctNum);
+                  if (remSec > 0 && Number.isFinite(remSec)) {
+                    const h = Math.floor(remSec / 3600);
+                    const m = Math.floor((remSec % 3600) / 60);
+                    const s = remSec % 60;
+                    etaText = h > 0 ? `~${h}h ${m}m left` : m > 0 ? `~${m}m ${s}s left` : `~${s}s left`;
+                  }
+                }
+              }
+              let tookText = '';
+              if (j.status === 'completed' && j.stats?.duration_sec && j.stats.duration_sec > 0) {
+                const sec = Math.round(j.stats.duration_sec);
+                const h = Math.floor(sec / 3600);
+                const m = Math.floor((sec % 3600) / 60);
+                const s = sec % 60;
+                tookText = h > 0 ? `Took ${h}h ${m}m` : m > 0 ? `Took ${m}m ${s}s` : `Took ${s}s`;
+              }
               const barColor =
                 j.status === 'completed'
                   ? 'bg-emerald-500'
@@ -309,6 +333,8 @@ export function DownloadsPage() {
                       {j.error_msg && <div className="mt-0.5 text-[11px] text-red-400">({j.error_msg})</div>}
                     </div>
                     <div className="flex items-center gap-2.5">
+                      {etaText && <span className="font-mono text-[11px] text-indigo-400">{etaText}</span>}
+                      {tookText && <span className="font-mono text-[11px] text-emerald-400">{tookText}</span>}
                       <span className="font-mono text-zinc-500">{pctText}</span>
                       <span
                         className={`rounded-full px-2 py-0.5 uppercase ${

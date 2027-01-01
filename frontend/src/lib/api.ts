@@ -173,6 +173,7 @@ export interface JobRow {
   stage?: string;
   stats?: AnalysisStats;
   error_msg: string;
+  started_at?: string;
   updated_at: string;
 }
 
