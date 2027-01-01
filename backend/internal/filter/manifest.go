@@ -644,15 +644,23 @@ func (r *JobRunner) processJob(jobID string) {
 	var subs []media.SubtitleTrack
 	_ = json.Unmarshal([]byte(subJSON), &subs)
 
+	disabledSet := map[string]bool{}
+	for _, df := range r.disabledFilters() {
+		disabledSet[df] = true
+	}
+	scanSubs := !disabledSet["language_religion"]
+
 	var segments []Segment
 	totalSubs := len(subs)
-	for idx, st := range subs {
-		if st.External && st.Path != "" {
-			segments = append(segments, ScanSubtitleFile(st.Path, terms, 150, 200)...)
-		}
-		if totalSubs > 0 {
-			pct := 35.0 + (float64(idx+1)/float64(totalSubs))*45.0
-			_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = ?, updated_at = datetime('now') WHERE id = ? AND status = 'running'`, pct, jobID)
+	if scanSubs {
+		for idx, st := range subs {
+			if st.External && st.Path != "" {
+				segments = append(segments, ScanSubtitleFile(st.Path, terms, 150, 200)...)
+			}
+			if totalSubs > 0 {
+				pct := 35.0 + (float64(idx+1)/float64(totalSubs))*45.0
+				_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = ?, updated_at = datetime('now') WHERE id = ? AND status = 'running'`, pct, jobID)
+			}
 		}
 	}
 	_, _ = r.db.Exec(`UPDATE jobs SET progress_pct = 85, stage = 'Writing .filter.json manifest...', updated_at = datetime('now') WHERE id = ? AND status = 'running'`, jobID)
@@ -684,6 +692,18 @@ func (r *JobRunner) aiSetting(key string) string {
 	var v string
 	_ = r.db.QueryRow(`SELECT value FROM app_settings WHERE key = ?`, key).Scan(&v)
 	return strings.TrimSpace(v)
+}
+
+func (r *JobRunner) disabledFilters() []string {
+	raw := r.aiSetting("ai_disabled_filters")
+	if raw == "" {
+		return []string{}
+	}
+	var out []string
+	if json.Unmarshal([]byte(raw), &out) != nil || out == nil {
+		return []string{}
+	}
+	return out
 }
 
 func (r *JobRunner) ollamaOverrides() (string, string, int) {
@@ -758,6 +778,7 @@ func (r *JobRunner) callAIWorker(ctx context.Context, jobID, fileID, workerURL, 
 		"external_api_key":     r.aiSetting("external_api_key"),
 		"external_api_model":   r.aiSetting("external_api_model"),
 		"prefiltered_segments": prefilteredSegments,
+		"disabled_filters":     r.disabledFilters(),
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

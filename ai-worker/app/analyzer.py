@@ -153,13 +153,23 @@ def detect_flashing_lights(
 ) -> list[dict[str, Any]]:
     """Uses FFmpeg signalstats metadata to detect rapid luminance swings (strobe/flashing lights)."""
     total_sec = (runtime_ms / 1000.0) if runtime_ms > 0 else 0.0
+    est_total_frames = max(1, int(round(total_sec * 4.0))) if total_sec > 0 else 0
     n_workers = max(1, min(8, int(extract_concurrency))) if total_sec >= 30.0 else 1
-    set_job_progress(job_id, 12.0, f"Scanning flashing lights ({n_workers}x)..." if n_workers > 1 else "Scanning flashing lights...")
+
+    def _flash_stage(done_frames: int) -> str:
+        w_tag = f" ({n_workers}x)" if n_workers > 1 else ""
+        if est_total_frames > 0:
+            return f"Scanning flashing lights · {done_frames}/{est_total_frames} frames{w_tag}..."
+        return f"Scanning flashing lights · {done_frames} frames{w_tag}..."
+
+    set_job_progress(job_id, 12.0, _flash_stage(0))
 
     lock = threading.Lock()
     worker_pts: dict[int, float] = {}
+    flash_frames_done = 0
 
     def _run_flash_chunk(w_idx: int, start_s: float, dur_s: float) -> list[tuple[float, float]]:
+        nonlocal flash_frames_done
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
         if n_workers > 1:
             cmd.extend(["-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}"])
@@ -182,15 +192,15 @@ def detect_flashing_lights(
                     try:
                         rel_t = float(line.split("pts_time:")[1].strip().split()[0])
                         cur_t = start_s + rel_t
-                        if total_sec > 0:
-                            with lock:
-                                worker_pts[w_idx] = rel_t
-                                done_sec = sum(worker_pts.values())
-                                set_job_progress(
-                                    job_id,
-                                    12.0 + min(1.0, done_sec / total_sec) * 10.0,
-                                    f"Scanning flashing lights ({n_workers}x)..." if n_workers > 1 else "Scanning flashing lights...",
-                                )
+                        with lock:
+                            flash_frames_done += 1
+                            if total_sec > 0:
+                                worker_pts[w_idx] = min(rel_t, dur_s) if n_workers > 1 else rel_t
+                                done_sec = min(total_sec, sum(worker_pts.values()))
+                                pct = 12.0 + min(1.0, done_sec / total_sec) * 10.0
+                            else:
+                                pct = 12.0
+                            set_job_progress(job_id, pct, _flash_stage(flash_frames_done))
                     except Exception:
                         pass
                 elif "lavfi.signalstats.YAVG=" in line:
@@ -296,16 +306,41 @@ def scan_sidecar_subtitles(video_path: str, wordlist: list[str]) -> list[dict[st
     return segments
 
 
-def _build_main_prompt() -> str:
-    cat_lines = ", ".join(f'{c["id"]} ({c["label"]})' for c in TAXONOMY["categories"])
+def _is_filter_enabled(cat_id: str, sub_id: str, disabled: set[str]) -> bool:
+    if cat_id in disabled:
+        return False
+    if sub_id and f"{cat_id}.{sub_id}" in disabled:
+        return False
+    return True
+
+
+def _active_categories(disabled: set[str]) -> list[dict[str, Any]]:
+    if not disabled:
+        return list(TAXONOMY["categories"])
+    out: list[dict[str, Any]] = []
+    for cat in TAXONOMY["categories"]:
+        cid = cat["id"]
+        if cid in disabled:
+            continue
+        subs = [s for s in cat.get("subcategories", []) if f"{cid}.{s['id']}" not in disabled]
+        if cat.get("subcategories") and not subs:
+            continue
+        out.append({**cat, "subcategories": subs})
+    return out
+
+
+def _build_main_prompt(active_cats: list[dict[str, Any]] | None = None) -> str:
+    cats = active_cats if active_cats is not None else TAXONOMY["categories"]
+    cat_lines = ", ".join(f'{c["id"]} ({c["label"]})' for c in cats)
     return (
         f"Filter check. Categories: {cat_lines}.\n"
         'Reply ONLY JSON: {"category":"none" or id,"confidence":0.0-1.0,"note":"short"}.'
     )
 
 
-def _build_grid_prompt(n_cells: int) -> str:
-    cat_lines = ", ".join(f'{c["id"]} ({c["label"]})' for c in TAXONOMY["categories"])
+def _build_grid_prompt(n_cells: int, active_cats: list[dict[str, Any]] | None = None) -> str:
+    cats = active_cats if active_cats is not None else TAXONOMY["categories"]
+    cat_lines = ", ".join(f'{c["id"]} ({c["label"]})' for c in cats)
     return (
         f"Inspect the {n_cells} numbered video cells (1..{n_cells}). Categories: {cat_lines}.\n"
         'Reply ONLY JSON: {"hits":[{"cell":1,"category":"id","confidence":0.85,"note":"short"}]}. '
@@ -313,8 +348,8 @@ def _build_grid_prompt(n_cells: int) -> str:
     )
 
 
-def _build_sub_prompt(cat_id: str) -> str:
-    cat = CATEGORY_MAP[cat_id]
+def _build_sub_prompt(cat_id: str, active_cat_map: dict[str, dict[str, Any]] | None = None) -> str:
+    cat = (active_cat_map or CATEGORY_MAP)[cat_id]
     sub_lines = ", ".join(f'{s["id"]} ({s["label"]})' for s in cat["subcategories"])
     return (
         f'Matched "{cat["label"]}". Pick best sub-category from: {sub_lines}.\n'
@@ -656,7 +691,13 @@ def classify_visual_frames(
     api_concurrency: int = 0,
     extract_concurrency: int = 2,
     prefiltered_segments: list[dict[str, Any]] | None = None,
+    disabled_filters: set[str] | None = None,
 ) -> list[dict[str, Any]]:
+    disabled_set = disabled_filters or set()
+    active_cats = _active_categories(disabled_set)
+    active_cat_map = {c["id"]: c for c in active_cats}
+    if not active_cats:
+        return []
     grid_size = max(1, min(10, int(grid_size)))
     concurrency = max(1, min(8, int(concurrency)))
     extract_concurrency = max(1, min(8, int(extract_concurrency)))
@@ -717,7 +758,7 @@ def classify_visual_frames(
             set_job_progress(job_id, 36.5, f"ONNX CLIP scoring frame 0/{total_frames}")
 
             def _score_one(idx: int) -> tuple[int, dict[str, Any]]:
-                return idx, score_frame(frames[idx])
+                return idx, score_frame(frames[idx], disabled_filters=disabled_set)
 
             with ThreadPoolExecutor(max_workers=onnx_workers) as pool:
                 futures = [pool.submit(_score_one, idx) for idx in range(len(frames))]
@@ -736,7 +777,7 @@ def classify_visual_frames(
                     cat = res["category"]
                     conf = float(res["confidence"])
                     if ai_engine == "onnx":
-                        if cat in CATEGORY_MAP and conf >= min_confidence:
+                        if cat in active_cat_map and conf >= min_confidence:
                             segments.append(
                                 _make_segment(
                                     idx, pts_times, interval_sec, cat, res["subcategory"],
@@ -744,7 +785,7 @@ def classify_visual_frames(
                                 )
                             )
                     else:
-                        if cat in CATEGORY_MAP and conf >= prefilter_thresh:
+                        if cat in active_cat_map and conf >= prefilter_thresh:
                             suspicious_indices.append(idx)
 
             suspicious_indices.sort()
@@ -784,24 +825,24 @@ def classify_visual_frames(
                     d1 = _call_vlm_json(
                         client, vlm_provider, ollama_url, ollama_model,
                         external_url, external_key, external_model,
-                        _build_main_prompt(), grid_b64, max_tokens=90,
+                        _build_main_prompt(active_cats), grid_b64, max_tokens=90,
                     )
                     cat = str(d1.get("category", "none"))
                     conf = float(d1.get("confidence", 0.0) or 0.0)
-                    if cat in CATEGORY_MAP and conf >= min_confidence:
+                    if cat in active_cat_map and conf >= min_confidence:
                         hits.append((batch_idxs[0], cat, conf, str(d1.get("note", ""))))
                 else:
                     d1 = _call_vlm_json(
                         client, vlm_provider, ollama_url, ollama_model,
                         external_url, external_key, external_model,
-                        _build_grid_prompt(len(batch_idxs)), grid_b64, max_tokens=200,
+                        _build_grid_prompt(len(batch_idxs), active_cats), grid_b64, max_tokens=200,
                     )
                     for h in d1.get("hits", []) or []:
                         try:
                             cell = int(h.get("cell", 0)) - 1
                             cat = str(h.get("category", "none"))
                             conf = float(h.get("confidence", 0.0) or 0.0)
-                            if 0 <= cell < len(batch_idxs) and cat in CATEGORY_MAP and conf >= min_confidence:
+                            if 0 <= cell < len(batch_idxs) and cat in active_cat_map and conf >= min_confidence:
                                 hits.append((batch_idxs[cell], cat, conf, str(h.get("note", ""))))
                         except Exception:
                             continue
@@ -809,19 +850,20 @@ def classify_visual_frames(
                 def _refine_hit(hit: tuple[int, str, float, str]) -> dict[str, Any]:
                     frame_idx, cat, conf, note = hit
                     subcat = ""
-                    valid_subs = {s["id"] for s in CATEGORY_MAP[cat]["subcategories"]}
-                    single_b64 = base64.b64encode(frames[frame_idx].read_bytes()).decode("ascii")
-                    with httpx.Client(timeout=90.0) as sub_client:
-                        d2 = _call_vlm_json(
-                            sub_client, vlm_provider, ollama_url, ollama_model,
-                            external_url, external_key, external_model,
-                            _build_sub_prompt(cat), single_b64, max_tokens=90,
-                        )
-                    cand = str(d2.get("subcategory", ""))
-                    if cand in valid_subs:
-                        subcat = cand
-                    if d2.get("note"):
-                        note = str(d2.get("note", ""))
+                    valid_subs = {s["id"] for s in active_cat_map[cat]["subcategories"]}
+                    if valid_subs:
+                        single_b64 = base64.b64encode(frames[frame_idx].read_bytes()).decode("ascii")
+                        with httpx.Client(timeout=90.0) as sub_client:
+                            d2 = _call_vlm_json(
+                                sub_client, vlm_provider, ollama_url, ollama_model,
+                                external_url, external_key, external_model,
+                                _build_sub_prompt(cat, active_cat_map), single_b64, max_tokens=90,
+                            )
+                        cand = str(d2.get("subcategory", ""))
+                        if cand in valid_subs:
+                            subcat = cand
+                        if d2.get("note"):
+                            note = str(d2.get("note", ""))
                     src = "hybrid_ai" if ai_engine == "hybrid" else ("external_ai" if vlm_provider == "external" else "local_ai")
                     return _make_segment(frame_idx, pts_times, interval_sec, cat, subcat, conf, src, note)
 
@@ -910,8 +952,10 @@ def analyze_video(
     external_api_key: str = "",
     external_api_model: str = "",
     prefiltered_segments: list[dict[str, Any]] | None = None,
+    disabled_filters: list[str] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
+    disabled_set = {str(x).strip() for x in (disabled_filters or []) if str(x).strip()}
     flash_thresh = flash_threshold if flash_threshold > 0 else float(os.getenv("FLASH_DELTA_THRESHOLD", "45"))
     effective_url = (ollama_url or os.getenv("OLLAMA_URL", "")).strip()
     effective_model = (ollama_model or os.getenv("OLLAMA_MODEL", "qwen2.5vl:3b")).strip()
@@ -940,14 +984,20 @@ def analyze_video(
         else:
             engine = "none"
 
+    run_flash = _is_filter_enabled("sensory_medical", "flashing_lights", disabled_set)
+    run_subs = _is_filter_enabled("language_religion", "", disabled_set)
+
     try:
-        set_job_progress(job_id, 11.0, "Scanning flashing lights & subtitles...")
         segments: list[dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_flash = pool.submit(detect_flashing_lights, video_path, flash_thresh, job_id, runtime_ms, eff_extract)
-            f_subs = pool.submit(scan_sidecar_subtitles, video_path, wordlist)
-            segments.extend(f_flash.result())
-            segments.extend(f_subs.result())
+        if run_flash or run_subs:
+            set_job_progress(job_id, 11.0, "Scanning flashing lights & subtitles...")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_flash = pool.submit(detect_flashing_lights, video_path, flash_thresh, job_id, runtime_ms, eff_extract) if run_flash else None
+                f_subs = pool.submit(scan_sidecar_subtitles, video_path, wordlist) if run_subs else None
+                if f_flash is not None:
+                    segments.extend(f_flash.result())
+                if f_subs is not None:
+                    segments.extend(f_subs.result())
 
         if engine in ("onnx", "hybrid", "ollama", "external") and not is_job_canceled(job_id):
             segments.extend(
@@ -971,6 +1021,7 @@ def analyze_video(
                     api_concurrency=eff_api,
                     extract_concurrency=eff_extract,
                     prefiltered_segments=prefiltered_segments,
+                    disabled_filters=disabled_set,
                 )
             )
 

@@ -11,8 +11,9 @@ import {
   Sparkles,
   ChevronDown,
   ChevronRight,
+  ListFilter,
 } from 'lucide-react';
-import { api, AuthUser, FilterAction, Library } from '../lib/api';
+import { api, AuthUser, FilterAction, Library, TAXONOMY_CATEGORIES } from '../lib/api';
 import { CategoryFilterEditor } from '../components/CategoryFilterEditor';
 import { useAuthStore } from '../store/auth';
 import { useToastStore } from '../store/toast';
@@ -71,6 +72,8 @@ export function SettingsPage() {
   const [newRole, setNewRole] = useState<'user' | 'admin'>('user');
 
   const [showFilters, setShowFilters] = useState(false);
+  const [disabledJobFilters, setDisabledJobFilters] = useState<string[]>([]);
+  const [expandedJobCats, setExpandedJobCats] = useState<Record<string, boolean>>({});
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
   const toggleSection = (key: string) => setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
   const [message, setMessage] = useState('');
@@ -120,6 +123,12 @@ export function SettingsPage() {
       setExternalApiUrl(s.settings.external_api_url || '');
       setExternalApiKey(s.settings.external_api_key || '');
       setExternalApiModel(s.settings.external_api_model || 'gpt-4o-mini');
+      try {
+        const parsedDisabled = s.settings.ai_disabled_filters ? JSON.parse(s.settings.ai_disabled_filters) : [];
+        setDisabledJobFilters(Array.isArray(parsedDisabled) ? parsedDisabled.filter((x) => typeof x === 'string') : []);
+      } catch {
+        setDisabledJobFilters([]);
+      }
       setLibraries(libs.libraries);
       setRules(fp.rules || {});
       setWordlists(wl.terms || []);
@@ -220,6 +229,56 @@ export function SettingsPage() {
       flash('Parallelism & performance settings saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save parallelism settings');
+    }
+  };
+
+  const toggleJobCategory = (catId: string) => {
+    setDisabledJobFilters((prev) => {
+      const next = new Set(prev);
+      if (next.has(catId)) {
+        next.delete(catId);
+        for (const k of Array.from(next)) {
+          if (k.startsWith(`${catId}.`)) next.delete(k);
+        }
+      } else {
+        next.add(catId);
+        for (const k of Array.from(next)) {
+          if (k.startsWith(`${catId}.`)) next.delete(k);
+        }
+      }
+      return Array.from(next);
+    });
+  };
+
+  const toggleJobSubcategory = (catId: string, subId: string, allSubIds: string[]) => {
+    const dotted = `${catId}.${subId}`;
+    setDisabledJobFilters((prev) => {
+      const next = new Set(prev);
+      if (next.has(catId)) {
+        next.delete(catId);
+        for (const sid of allSubIds) {
+          if (sid !== subId) next.add(`${catId}.${sid}`);
+        }
+      } else if (next.has(dotted)) {
+        next.delete(dotted);
+      } else {
+        next.add(dotted);
+        if (allSubIds.length > 0 && allSubIds.every((sid) => next.has(`${catId}.${sid}`))) {
+          next.add(catId);
+          for (const sid of allSubIds) next.delete(`${catId}.${sid}`);
+        }
+      }
+      return Array.from(next);
+    });
+  };
+
+  const onSaveJobFilters = async () => {
+    try {
+      await api.updateSettings({ ai_disabled_filters: JSON.stringify(disabledJobFilters) });
+      await loadAll();
+      flash('AI Scene Filtering Job rules saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save AI job filter rules');
     }
   };
 
@@ -887,6 +946,142 @@ export function SettingsPage() {
                   </button>
                 </div>
               </form>
+            )}
+          </section>
+
+          <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900/60 space-y-4">
+            <button
+              type="button"
+              onClick={() => toggleSection('ai_job_filters')}
+              className="flex w-full items-center justify-between text-left"
+            >
+              <span className="flex items-center gap-2 text-sm font-semibold">
+                {openSections.ai_job_filters ? <ChevronDown className="h-4 w-4 text-indigo-400" /> : <ChevronRight className="h-4 w-4 text-indigo-400" />}
+                <ListFilter className="h-4 w-4 text-indigo-400" />
+                AI Scene Filtering Job
+              </span>
+              <span className="text-xs text-zinc-500">
+                {(() => {
+                  const enabledCats = TAXONOMY_CATEGORIES.filter((c) => !disabledJobFilters.includes(c.id)).length;
+                  return `${enabledCats}/${TAXONOMY_CATEGORIES.length} categories enabled · ${openSections.ai_job_filters ? 'Hide' : 'Show'}`;
+                })()}
+              </span>
+            </button>
+
+            {openSections.ai_job_filters && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-zinc-500">
+                    Choose which main categories and sub-categories are scanned during AI &amp; FFmpeg analysis jobs. Disabled filters are skipped for faster jobs and fewer false positives (applies to new or Force Re-Analyze jobs).
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDisabledJobFilters([])}
+                      className="rounded-lg border border-zinc-300 px-2.5 py-1 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                    >
+                      Enable All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDisabledJobFilters(TAXONOMY_CATEGORIES.map((c) => c.id))}
+                      className="rounded-lg border border-zinc-300 px-2.5 py-1 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                    >
+                      Disable All
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  {TAXONOMY_CATEGORIES.map((cat) => {
+                    const catDisabled = disabledJobFilters.includes(cat.id);
+                    const subIds = cat.subcategories.map((s) => s.id);
+                    const enabledSubCount = catDisabled
+                      ? 0
+                      : subIds.filter((sid) => !disabledJobFilters.includes(`${cat.id}.${sid}`)).length;
+                    const isOpen = !!expandedJobCats[cat.id];
+
+                    return (
+                      <div
+                        key={cat.id}
+                        className={`rounded-xl border transition ${
+                          catDisabled
+                            ? 'border-zinc-200/70 bg-zinc-100/70 opacity-70 dark:border-zinc-800/60 dark:bg-zinc-900/30'
+                            : 'border-zinc-200 bg-zinc-50/50 dark:border-zinc-800 dark:bg-zinc-950/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-3 px-4 py-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-medium">{cat.label}</span>
+                              <span className="text-[11px] text-zinc-500">
+                                ({enabledSubCount}/{subIds.length} sub-categories)
+                              </span>
+                            </div>
+                            <p className="text-xs text-zinc-500">{cat.desc}</p>
+                            {subIds.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedJobCats((p) => ({ ...p, [cat.id]: !p[cat.id] }))}
+                                className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-indigo-500 hover:text-indigo-400"
+                              >
+                                {isOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                                Sub-categories ({subIds.length})
+                              </button>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => toggleJobCategory(cat.id)}
+                            className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                              catDisabled
+                                ? 'border border-zinc-300 bg-white text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400'
+                                : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                            }`}
+                          >
+                            {catDisabled ? 'Disabled' : 'Enabled'}
+                          </button>
+                        </div>
+
+                        {isOpen && subIds.length > 0 && (
+                          <div className="border-t border-zinc-200 px-4 py-2.5 grid gap-2 sm:grid-cols-2 dark:border-zinc-800">
+                            {cat.subcategories.map((sub) => {
+                              const subEnabled = !catDisabled && !disabledJobFilters.includes(`${cat.id}.${sub.id}`);
+                              return (
+                                <button
+                                  key={sub.id}
+                                  type="button"
+                                  onClick={() => toggleJobSubcategory(cat.id, sub.id, subIds)}
+                                  className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition ${
+                                    subEnabled
+                                      ? 'border-emerald-500/30 bg-emerald-500/10 text-zinc-900 dark:text-zinc-100'
+                                      : 'border-zinc-200 bg-zinc-100 text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50'
+                                  }`}
+                                >
+                                  <span className="truncate font-medium">{sub.label}</span>
+                                  <span className={`shrink-0 text-[10px] font-semibold uppercase ${subEnabled ? 'text-emerald-400' : 'text-zinc-500'}`}>
+                                    {subEnabled ? 'On' : 'Off'}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => void onSaveJobFilters()}
+                    className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500"
+                  >
+                    Save AI Job Filters
+                  </button>
+                </div>
+              </div>
             )}
           </section>
 

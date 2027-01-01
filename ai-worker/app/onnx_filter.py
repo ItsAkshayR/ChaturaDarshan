@@ -189,7 +189,7 @@ def _preprocess_image(image_path: Path) -> np.ndarray:
     return np.expand_dims(arr, axis=0)
 
 
-def score_frame(image_path: Path) -> dict[str, Any]:
+def score_frame(image_path: Path, disabled_filters: set[str] | None = None) -> dict[str, Any]:
     """
     Returns {"category": str, "subcategory": str, "confidence": float, "suspicious": bool}
     using CLIP zero-shot softmax against benign vs. flagged prompts.
@@ -224,6 +224,8 @@ def score_frame(image_path: Path) -> dict[str, Any]:
             if p > best_benign:
                 best_benign = p
         else:
+            if disabled_filters and (cat in disabled_filters or (sub and f"{cat}.{sub}" in disabled_filters)):
+                continue
             flagged_sum += p
             if p > best_prob:
                 best_prob = p
