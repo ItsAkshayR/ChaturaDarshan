@@ -713,6 +713,83 @@ def scan_subtitles_with_llm(
     return out
 
 
+_CONTEXT_VERIFICATION_RUBRICS: dict[str, dict[str, str]] = {
+    "romance_intimacy": {
+        "fp": "Platonic family/friend hugs, comforting someone crying, CPR/first-aid, normal seated conversation, or non-romantic close-ups.",
+        "keep": "Romantic intimacy, kissing, making out, bedroom intimacy, flirting, or sexual assault.",
+    },
+    "nudity_modesty": {
+        "fp": "Fully clothed people in skin-toned/beige outfits, close-up faces or hands, or normal fully-clothed sports/swimming.",
+        "keep": "Undressing, partial or full nudity, lingerie/bikini/revealing attire, showering, or suggestive dancing.",
+    },
+    "violence_combat": {
+        "fp": "Sports or gym training, playful roughhousing, actors/stunt rehearsal, video games/TV-within-TV, or verbal arguments with no physical attack.",
+        "keep": "Real physical fighting, slaps/beatings, weapon threats, gunfire, explosions, torture, or domestic abuse.",
+    },
+    "gore_medical": {
+        "fp": "Red paint, ketchup/food, red stage lighting, verbal metaphors ('bloody hell'), or calm doctor consultation with no blood/needles.",
+        "keep": "Real bleeding, graphic wounds, surgery/incisions, syringe injections, vomiting, or dead bodies.",
+    },
+    "horror_suspense": {
+        "fp": "Normal nighttime/dimly lit conversation, power outage, harmless Halloween costume/party, or comedy.",
+        "keep": "Genuine terror, monsters/ghosts/demons, jumpscares, stalking/home invasion, or drowning/trapped panic.",
+    },
+    "self_harm_trauma": {
+        "fp": "Cooking/chopping food with a knife, shaving, figures of speech ('dying of boredom'), or routine hospital checkup.",
+        "keep": "Self-harm, suicide attempts, child endangerment/abduction, or pregnancy/infant loss.",
+    },
+    "animal_harm": {
+        "fp": "Petting or playing with pets, cooking/eating normal food, wildlife documentary, or stuffed animals.",
+        "keep": "Animal injury, cruelty, death, hunting/slaughter, or forced animal fighting.",
+    },
+    "language_religion": {
+        "fp": "Peaceful prayer, wedding, or respectful ceremony in a temple, church, or mosque.",
+        "keep": "Fighting, vandalism, or overt disrespect inside a sacred place.",
+    },
+    "substances_addiction": {
+        "fp": "Drinking coffee, tea, water, or juice; steam/fog/cold breath mistaken for smoke; candy/vitamins; or board games mistaken for casino gambling.",
+        "keep": "Smoking/vaping/cannabis, alcohol/drunkenness, illegal drugs, drug needles/overdose, or casino gambling.",
+    },
+    "phobias": {
+        "fp": "Toy snakes/spiders, patterned fabric/food mistaken for trypophobia, calm beach/pool swimming, or candles/campfire mistaken for dangerous fire.",
+        "keep": "Real snakes/insects, dangerous heights, deep water/sharks, creepy clowns/dolls, hole clusters, or dangerous building fire.",
+    },
+    "sensitive_themes": {
+        "fp": "Normal car driving/traffic, magic tricks/Halloween mistaken for occult, or normal religious discussion.",
+        "keep": "Car/plane crashes or disasters, kidnapping/hostage, occult/dark rituals, or sacred figure depictions.",
+    },
+}
+
+
+def _build_context_verification_prompt(
+    cat: str,
+    sub: str,
+    conf: float,
+    dialogue: str,
+    active_cat_map: dict[str, dict[str, Any]],
+    note: str = "",
+) -> str:
+    cat_obj = active_cat_map.get(cat) or CATEGORY_MAP.get(cat, {})
+    cat_label = cat_obj.get("label", cat)
+    sub_obj = next((s for s in cat_obj.get("subcategories", []) if s["id"] == sub), None)
+    sub_desc = f" -> {sub} ({sub_obj['label']}: {sub_obj['desc']})" if sub_obj else (f" -> {sub}" if sub else "")
+    rubric = _CONTEXT_VERIFICATION_RUBRICS.get(cat, {
+        "fp": "Harmless everyday conversation, props, metaphors, or unrelated scenes.",
+        "keep": f"Scene genuinely depicts {cat_label}.",
+    })
+    valid_subs = [f"{s['id']} ({s['label']})" for s in cat_obj.get("subcategories", [])]
+    return (
+        f"Flagged by ONNX Visual AI: {cat} ({cat_label}){sub_desc} [confidence {conf:.2f}]"
+        + (f" ({note})" if note else "")
+        + f".\nSurrounding dialogue (+/-15s): {dialogue}\n"
+        f"FALSE POSITIVE criteria for {cat}: {rubric['fp']}\n"
+        f"KEEP criteria for {cat}: {rubric['keep']}\n"
+        + (f"Valid subcategories: {', '.join(valid_subs)}.\n" if valid_subs else "")
+        + 'If dialogue clearly matches FALSE POSITIVE criteria, set keep=false; otherwise (or if unsure) set keep=true.\n'
+        + 'Reply ONLY JSON: {"keep": true|false, "subcategory": "optional_id", "reason": "short 1-sentence reason"}.'
+    )
+
+
 def _verify_onnx_with_subtitle_context(
     segments: list[dict[str, Any]],
     cues: list[dict[str, Any]],
@@ -750,26 +827,19 @@ def _verify_onnx_with_subtitle_context(
             dialogue = " | ".join(nearby[:12])
             cat = seg["category"]
             sub = seg.get("subcategory", "")
-            valid_subs = [s["id"] for s in active_cat_map.get(cat, {}).get("subcategories", [])]
-            prompt = (
-                f"Visual AI (ONNX) flagged a video scene as '{cat}'"
-                + (f".{sub}" if sub else "")
-                + f" (confidence {seg['confidence']}).\n"
-                f"Surrounding movie dialogue (+/-15s): {dialogue}\n"
-                "Based on the dialogue context, is this likely a harmless false positive "
-                "(e.g. normal conversation, joke, medical checkup, friendly hug, metaphor) or should it be kept? "
-                + (f"Valid subcategories for {cat}: {', '.join(valid_subs)}. " if valid_subs else "")
-                + 'Reply ONLY JSON: {"keep": true|false, "subcategory": "optional_id", "reason": "short"}.'
+            valid_sub_ids = {s["id"] for s in active_cat_map.get(cat, {}).get("subcategories", [])}
+            prompt = _build_context_verification_prompt(
+                cat, sub, float(seg.get("confidence", 0.0)), dialogue, active_cat_map,
             )
             try:
                 res = _call_text_llm_json(
                     client, provider, ollama_url, ollama_model,
-                    external_url, external_key, external_model, prompt, max_tokens=100,
+                    external_url, external_key, external_model, prompt, max_tokens=120,
                 )
                 if res.get("keep") is False:
                     continue
                 cand_sub = str(res.get("subcategory", "")).strip()
-                if cand_sub and cand_sub in valid_subs:
+                if cand_sub and cand_sub in valid_sub_ids:
                     seg["subcategory"] = cand_sub
                 if res.get("reason"):
                     seg["note"] = f"{seg.get('note', '')} · {str(res['reason'])[:60]}".strip(" ·")
@@ -811,6 +881,9 @@ def _make_segment(
     }
 
 
+SENSITIVE_CATEGORIES = {"romance_intimacy", "nudity_modesty"}
+
+
 def _refine_onnx_boundaries(
     video_path: str,
     segments: list[dict[str, Any]],
@@ -820,11 +893,14 @@ def _refine_onnx_boundaries(
     disabled_set: set[str],
     custom_prompts: dict[str, str],
     job_id: str,
+    runtime_ms: int = 0,
+    onnx_concurrency: int = 2,
 ) -> list[dict[str, Any]]:
-    """Probes 0.5s-spaced frames at each ONNX segment's start/end edges for sub-second boundary accuracy."""
+    """Probes lead-in/lead-out edges for sub-second boundary accuracy (4fps + adaptive expansion for sensitive categories)."""
     if not segments or is_job_canceled(job_id):
         return segments
-    probe_win_s = max(2.0, float(interval_sec) + 1.0)
+    total_sec = (runtime_ms / 1000.0) if runtime_ms > 0 else 0.0
+    eff_workers = max(1, min(4, int(onnx_concurrency)))
     with tempfile.TemporaryDirectory(prefix="cd-onnx-edge-") as edge_tmp:
         total_segs = len(segments)
         for s_idx, seg in enumerate(segments):
@@ -832,55 +908,124 @@ def _refine_onnx_boundaries(
                 break
             cat = seg["category"]
             sub = seg.get("subcategory", "")
+            is_sensitive = cat in SENSITIVE_CATEGORIES
             eff_thresh = _effective_threshold(cat, sub, min_confidence, tuning_map)
-            probe_thresh = max(0.46, eff_thresh - 0.14)
+
+            if is_sensitive:
+                probe_fps = 4
+                step_s = 0.25
+                probe_win_s = max(5.0, float(interval_sec) * 2.5)
+                max_expansions = 2
+                max_miss_streak = 3
+                probe_thresh = max(0.40, eff_thresh - 0.20)
+                match_cats = SENSITIVE_CATEGORIES
+                pad_before_ms = 750
+                pad_after_ms = 900
+            else:
+                probe_fps = 2
+                step_s = 0.5
+                probe_win_s = max(2.0, float(interval_sec) + 1.0)
+                max_expansions = 0
+                max_miss_streak = 2
+                probe_thresh = max(0.46, eff_thresh - 0.14)
+                match_cats = {cat}
+                pad_before_ms = 400
+                pad_after_ms = 400
 
             orig_start_s = seg["start_ms"] / 1000.0
             orig_end_s = seg["end_ms"] / 1000.0
 
-            def _probe_edge(win_start_s: float, win_end_s: float, tag: str) -> list[tuple[float, bool]]:
-                dur_s = max(0.5, win_end_s - win_start_s)
-                prefix = f"e{s_idx:03d}_{tag}_"
+            def _probe_edge(win_start_s: float, win_end_s: float, tag: str, exp_idx: int) -> list[tuple[float, bool]]:
+                dur_s = max(step_s, win_end_s - win_start_s)
+                prefix = f"e{s_idx:03d}_{tag}_{exp_idx}_"
                 out_pat = os.path.join(edge_tmp, f"{prefix}%04d.jpg")
                 cmd = [
                     "ffmpeg", "-hide_banner", "-loglevel", "error",
                     "-ss", f"{win_start_s:.3f}", "-t", f"{dur_s:.3f}",
                     "-i", video_path,
-                    "-vf", "fps=2,scale=384:-1",
+                    "-vf", f"fps={probe_fps},scale=384:-1",
                     "-q:v", "6",
                     out_pat,
                 ]
                 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
-                out: list[tuple[float, bool]] = []
-                for f_idx, fp in enumerate(sorted(Path(edge_tmp).glob(f"{prefix}*.jpg"))):
-                    t_s = win_start_s + f_idx * 0.5
+                fps_files = sorted(Path(edge_tmp).glob(f"{prefix}*.jpg"))
+                if not fps_files:
+                    return []
+
+                def _score_probe(item: tuple[int, Path]) -> tuple[float, bool]:
+                    f_idx, fp = item
+                    t_s = win_start_s + f_idx * step_s
                     try:
                         res = score_frame(fp, disabled_filters=disabled_set, custom_prompts=custom_prompts)
-                        matched = res["category"] == cat and float(res["confidence"]) >= probe_thresh
+                        matched = res["category"] in match_cats and float(res["confidence"]) >= probe_thresh
                     except Exception:
                         matched = False
-                    out.append((t_s, matched))
-                return out
+                    return t_s, matched
 
-            lead_in_start = max(0.0, orig_start_s - probe_win_s)
-            if orig_start_s > lead_in_start + 0.4:
-                in_probes = _probe_edge(lead_in_start, orig_start_s, "in")
-                for t_s, matched in reversed(in_probes):
+                if eff_workers > 1 and len(fps_files) > 2:
+                    with ThreadPoolExecutor(max_workers=min(eff_workers, len(fps_files))) as pool:
+                        return list(pool.map(_score_probe, enumerate(fps_files)))
+                return [_score_probe(item) for item in enumerate(fps_files)]
+
+            lead_in_end = orig_start_s
+            for exp_idx in range(max_expansions + 1):
+                if is_job_canceled(job_id):
+                    break
+                lead_in_start = max(0.0, lead_in_end - probe_win_s)
+                if lead_in_end <= lead_in_start + step_s:
+                    break
+                in_probes = _probe_edge(lead_in_start, lead_in_end, "in", exp_idx)
+                if not in_probes:
+                    break
+                miss_streak = 0
+                matched_outer = False
+                for f_i, (t_s, matched) in enumerate(reversed(in_probes)):
                     if matched:
                         seg["start_ms"] = min(seg["start_ms"], int(t_s * 1000))
+                        miss_streak = 0
+                        if f_i == len(in_probes) - 1:
+                            matched_outer = True
                     else:
-                        break
-
-            out_probes = _probe_edge(orig_end_s, orig_end_s + probe_win_s, "out")
-            for t_s, matched in out_probes:
-                if matched:
-                    seg["end_ms"] = max(seg["end_ms"], int((t_s + 0.5) * 1000))
-                else:
+                        miss_streak += 1
+                        if miss_streak >= max_miss_streak:
+                            break
+                if not matched_outer or lead_in_start <= 0.0:
                     break
+                lead_in_end = lead_in_start
 
-            # Small safety pad so scenes never leak a split-second before or after
-            seg["start_ms"] = max(0, seg["start_ms"] - 400)
-            seg["end_ms"] = seg["end_ms"] + 400
+            lead_out_start = orig_end_s
+            for exp_idx in range(max_expansions + 1):
+                if is_job_canceled(job_id):
+                    break
+                lead_out_end = lead_out_start + probe_win_s
+                if total_sec > 0:
+                    lead_out_end = min(total_sec, lead_out_end)
+                if lead_out_end <= lead_out_start + step_s:
+                    break
+                out_probes = _probe_edge(lead_out_start, lead_out_end, "out", exp_idx)
+                if not out_probes:
+                    break
+                miss_streak = 0
+                matched_outer = False
+                for f_i, (t_s, matched) in enumerate(out_probes):
+                    if matched:
+                        seg["end_ms"] = max(seg["end_ms"], int((t_s + step_s) * 1000))
+                        miss_streak = 0
+                        if f_i == len(out_probes) - 1:
+                            matched_outer = True
+                    else:
+                        miss_streak += 1
+                        if miss_streak >= max_miss_streak:
+                            break
+                if not matched_outer or (total_sec > 0 and lead_out_end >= total_sec):
+                    break
+                lead_out_start = lead_out_end
+
+            # Protective safety pad (wider on sensitive scenes so nothing leaks before/after)
+            seg["start_ms"] = max(0, seg["start_ms"] - pad_before_ms)
+            seg["end_ms"] = seg["end_ms"] + pad_after_ms
+            if runtime_ms > 0:
+                seg["end_ms"] = min(runtime_ms, seg["end_ms"])
             set_job_progress(
                 job_id,
                 92.0 + ((s_idx + 1) / max(1, total_segs)) * 5.0,
@@ -970,11 +1115,14 @@ def classify_visual_frames(
         if is_job_canceled(job_id):
             return []
 
-        # 1. Seed strong hits, suppress isolated 1-frame spikes, and extend into adjacent dips
+        # 1. Seed strong hits, never drop sensitive 1-frame hits, and extend into adjacent dips
         seed_idxs = {i for i, (c, _s, cf, th) in onnx_scores.items() if cf >= th}
         kept: dict[int, tuple[str, str, float, float]] = {}
         for i in sorted(seed_idxs):
             c, s, cf, th = onnx_scores[i]
+            if c in SENSITIVE_CATEGORIES:
+                kept[i] = (c, s, cf, th)
+                continue
             has_neighbor = any(
                 j != i and j in onnx_scores and onnx_scores[j][0] == c and onnx_scores[j][2] >= max(0.45, th - 0.14)
                 for j in range(i - 2, i + 3)
@@ -984,11 +1132,13 @@ def classify_visual_frames(
 
         for i in list(kept.keys()):
             c, _s, _cf, th = kept[i]
-            ext_thresh = max(0.46, th - 0.14)
+            is_sens = c in SENSITIVE_CATEGORIES
+            ext_thresh = max(0.42, th - 0.18) if is_sens else max(0.46, th - 0.14)
+            valid_nb_cats = SENSITIVE_CATEGORIES if is_sens else {c}
             for nb in (i - 1, i + 1):
                 if nb not in kept and nb in onnx_scores:
                     nc, ns, ncf, nth = onnx_scores[nb]
-                    if nc == c and ncf >= ext_thresh:
+                    if nc in valid_nb_cats and ncf >= ext_thresh:
                         kept[nb] = (nc, ns, ncf, nth)
 
         for i in sorted(kept.keys()):
@@ -1004,6 +1154,7 @@ def classify_visual_frames(
     segments = _refine_onnx_boundaries(
         video_path, segments, interval_sec, min_confidence,
         tuning_map, disabled_set, custom_prompts, job_id,
+        runtime_ms=runtime_ms, onnx_concurrency=eff_onnx,
     )
     segments = merge_adjacent_segments(segments, gap_ms=max(1500, interval_sec * 1000))
 
@@ -1112,6 +1263,7 @@ def analyze_video(
         subtitle_cues = _load_sidecar_subtitle_cues(video_path)
         llm_provider = "external" if ext_url else "ollama"
         has_text_llm = bool(ext_url or effective_url)
+        use_text_llm = (engine == "onnx_llm") and has_text_llm and bool(subtitle_cues)
 
         if run_flash or run_subs:
             set_job_progress(job_id, 11.0, "Scanning flashing lights & subtitles...")
@@ -1125,7 +1277,7 @@ def analyze_video(
                         ext_url, ext_key, ext_model, disabled_set, min_confidence_clamp(min_conf),
                         filter_tuning or {}, job_id,
                     )
-                    if (engine != "none" and has_text_llm and subtitle_cues)
+                    if use_text_llm
                     else None
                 )
                 if f_flash is not None:
@@ -1158,7 +1310,7 @@ def analyze_video(
                     extract_concurrency=eff_extract,
                     disabled_filters=disabled_set,
                     filter_tuning=filter_tuning,
-                    subtitle_cues=subtitle_cues,
+                    subtitle_cues=subtitle_cues if use_text_llm else None,
                 )
             )
 
@@ -1179,9 +1331,9 @@ def analyze_video(
                 sub_counts[k] = sub_counts.get(k, 0) + 1
 
         if engine != "none":
-            if has_text_llm and subtitle_cues:
+            if use_text_llm:
                 llm_name = ext_model if ext_url else effective_model
-                engine_label = f"ONNX CLIP + Subtitle LLM ({llm_name})"
+                engine_label = f"ONNX + Subtitle LLM ({llm_name})"
             else:
                 engine_label = "ONNX CLIP (CPU)"
         else:
@@ -1246,14 +1398,9 @@ def recheck_segment(
             "explanation": "No subtitle dialogue found around this timestamp; keeping visual ONNX detection.",
         }
 
-    target_desc = f"{category}" + (f" ({subcategory})" if subcategory else "")
-    prompt = (
-        f"ONNX visual detector flagged this clip as '{target_desc}'"
-        + (f" ({note}). " if note else ". ")
-        + f"Surrounding movie dialogue (+/-15s): {' | '.join(nearby[:14])}\n"
-        + "Based on the dialogue context, is this likely a harmless false positive "
-        + "(such as normal conversation, joke, medical checkup, friendly hug, or metaphor) or genuinely flagged? "
-        + 'Respond strictly as JSON: {"confirmed": true|false, "explanation": "short 1-sentence reason"}.'
+    dialogue = " | ".join(nearby[:14])
+    prompt = _build_context_verification_prompt(
+        category, subcategory, 0.70, dialogue, CATEGORY_MAP, note=note,
     )
     try:
         with httpx.Client(timeout=45.0) as client:
@@ -1266,8 +1413,8 @@ def recheck_segment(
                     "confirmed": True,
                     "explanation": "Text LLM returned an empty response; keeping segment.",
                 }
-            confirmed = bool(data.get("confirmed", True))
-            explanation = str(data.get("explanation", "")).strip() or (
+            confirmed = bool(data.get("keep", data.get("confirmed", True)))
+            explanation = str(data.get("reason", data.get("explanation", ""))).strip() or (
                 "Subtitle context supports keeping this segment."
                 if confirmed
                 else "Subtitle context indicates this segment is a false positive."

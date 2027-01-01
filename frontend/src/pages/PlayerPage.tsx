@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import Hls from 'hls.js';
 import {
   ArrowLeft,
   AlertTriangle,
   CheckCircle2,
+  ChevronRight,
   Subtitles,
   Scissors,
   Download,
@@ -72,11 +73,14 @@ function resolveSegmentAction(rules: Record<string, FilterAction>, category: str
 
 export function PlayerPage() {
   const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const user = useAuthStore((s) => s.user);
   const addToast = useToastStore((s) => s.show);
   const tParam = searchParams.get('t');
   const previewParam = user?.role === 'admin' ? searchParams.get('preview') : null;
+  const reviewParam = user?.role === 'admin' && searchParams.get('review') === '1';
+  const reviewCatParam = user?.role === 'admin' ? searchParams.get('cat') : null;
   const parsedTSec = tParam !== null ? Number(tParam) : NaN;
   const hasExplicitTSec = Number.isFinite(parsedTSec) && parsedTSec >= 0;
 
@@ -88,10 +92,16 @@ export function PlayerPage() {
   const userMutedRef = useRef<boolean>(false);
   const filterMutedRef = useRef<boolean>(false);
   const bypassedSegIdRef = useRef<string | null>(previewParam);
+  const reviewJumpingRef = useRef<boolean>(false);
+  const reviewReadySegIdRef = useRef<string | null>(null);
+  const initialSeekSecRef = useRef<number | null>(null);
 
   const [previewSeg, setPreviewSeg] = useState<FilterSegment | null>(null);
   const [dismissedSkipBtn, setDismissedSkipBtn] = useState(false);
   const [recheckingPreview, setRecheckingPreview] = useState(false);
+  const [reviewActive, setReviewActive] = useState(false);
+  const [reviewIndex, setReviewIndex] = useState(0);
+  const [reviewDone, setReviewDone] = useState(false);
 
   const [item, setItem] = useState<MediaItem | null>(null);
   const [streamInfo, setStreamInfo] = useState<StreamStartResponse | null>(null);
@@ -189,21 +199,46 @@ export function PlayerPage() {
         setManifest(mf.manifest);
         setManifestStatus(mf.status);
 
-        if (previewParam && mf.manifest?.segments) {
+        let reviewStartSec: number | null = null;
+        if (reviewParam && mf.manifest?.segments?.length) {
+          const queue = mf.manifest.segments
+            .filter((s) => !reviewCatParam || s.category === reviewCatParam)
+            .slice()
+            .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+          if (queue.length > 0) {
+            setReviewActive(true);
+            setReviewIndex(0);
+            setReviewDone(false);
+            reviewReadySegIdRef.current = queue[0].id;
+            reviewStartSec = Math.max(0, Math.floor(queue[0].start_ms / 1000) - 2);
+          } else {
+            setReviewActive(false);
+            reviewReadySegIdRef.current = null;
+          }
+          bypassedSegIdRef.current = null;
+          setPreviewSeg(null);
+        } else if (previewParam && mf.manifest?.segments) {
+          setReviewActive(false);
+          reviewReadySegIdRef.current = null;
           const targetSeg = mf.manifest.segments.find((s) => s.id === previewParam) || null;
           bypassedSegIdRef.current = targetSeg ? targetSeg.id : null;
           setPreviewSeg(targetSeg);
           setDismissedSkipBtn(false);
         } else {
+          setReviewActive(false);
+          reviewReadySegIdRef.current = null;
           bypassedSegIdRef.current = null;
           setPreviewSeg(null);
         }
 
         const startSec = hasExplicitTSec
           ? parsedTSec
-          : mediaItem.position_ms > 5000 && !mediaItem.completed
-            ? mediaItem.position_ms / 1000
-            : 0;
+          : reviewStartSec !== null
+            ? reviewStartSec
+            : mediaItem.position_ms > 5000 && !mediaItem.completed
+              ? mediaItem.position_ms / 1000
+              : 0;
+        initialSeekSecRef.current = startSec;
         const stream = await api.startStream(mediaItem.file_id, startSec);
         if (!active) {
           if (stream.session_id) void api.stopHLS(stream.session_id);
@@ -268,6 +303,17 @@ export function PlayerPage() {
     return segs.filter((s) => s.category === breakdownCat);
   }, [manifest, breakdownCat]);
 
+  const reviewQueue = useMemo(() => {
+    if (!reviewParam || !manifest?.segments?.length) return [];
+    return manifest.segments
+      .filter((s) => !reviewCatParam || s.category === reviewCatParam)
+      .slice()
+      .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  }, [reviewParam, reviewCatParam, manifest]);
+
+  const safeReviewIdx = reviewQueue.length > 0 ? Math.min(reviewIndex, reviewQueue.length - 1) : 0;
+  const currentReviewSeg = reviewActive && reviewQueue.length > 0 ? reviewQueue[safeReviewIdx] : null;
+
   // Attach Direct Play or HLS stream
   useEffect(() => {
     const video = videoRef.current;
@@ -278,11 +324,15 @@ export function PlayerPage() {
     }
     if (streamInfo.mode === 'direct_play') {
       video.src = streamInfo.url;
-      const resumeSec = hasExplicitTSec
-        ? parsedTSec
-        : item && item.position_ms > 5000 && !item.completed && !streamInfo.start_sec
-          ? item.position_ms / 1000
-          : 0;
+      const resumeSec =
+        initialSeekSecRef.current !== null
+          ? initialSeekSecRef.current
+          : hasExplicitTSec
+            ? parsedTSec
+            : item && item.position_ms > 5000 && !item.completed && !streamInfo.start_sec
+              ? item.position_ms / 1000
+              : 0;
+      initialSeekSecRef.current = null;
       if (resumeSec > 0 && !streamInfo.start_sec) {
         video.addEventListener('loadedmetadata', () => {
           video.currentTime = resumeSec;
@@ -291,6 +341,7 @@ export function PlayerPage() {
       void video.play().catch(() => {});
       return;
     }
+    initialSeekSecRef.current = null;
     if (Hls.isSupported()) {
       const hls = new Hls({ enableWorker: true, lowLatencyMode: false });
       hls.loadSource(streamInfo.url);
@@ -323,7 +374,35 @@ export function PlayerPage() {
       }
       setPlaying(!video.paused && !video.ended);
 
-      if (!editorOpen && activeTimeline.length > 0 && !video.seeking) {
+      if (reviewActive) {
+        setBlackoutActive(false);
+        setBlurActive(false);
+        setActiveLabel('');
+        if (filterMutedRef.current) {
+          video.muted = userMutedRef.current;
+          filterMutedRef.current = false;
+        }
+        const nowMs = absSec * 1000;
+        if (
+          !reviewDone &&
+          currentReviewSeg &&
+          !video.paused &&
+          !video.seeking &&
+          video.readyState >= 2 &&
+          !reviewJumpingRef.current &&
+          reviewReadySegIdRef.current === currentReviewSeg.id &&
+          nowMs >= currentReviewSeg.end_ms + 1500
+        ) {
+          if (safeReviewIdx + 1 < reviewQueue.length) {
+            void jumpToReviewScene(safeReviewIdx + 1);
+          } else {
+            reviewReadySegIdRef.current = null;
+            video.pause();
+            setReviewDone(true);
+            addToast(`Finished reviewing all ${reviewQueue.length} filtered scene(s).`, 'success');
+          }
+        }
+      } else if (!editorOpen && activeTimeline.length > 0 && !video.seeking) {
         const nowMs = absSec * 1000;
         if (previewSeg && (nowMs >= previewSeg.end_ms || nowMs < Math.max(0, previewSeg.start_ms - 15000))) {
           bypassedSegIdRef.current = null;
@@ -391,7 +470,7 @@ export function PlayerPage() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [activeTimeline, editorOpen, streamInfo, previewSeg]);
+  }, [activeTimeline, editorOpen, streamInfo, previewSeg, reviewActive, reviewDone, currentReviewSeg, safeReviewIdx, reviewQueue]);
 
   // True full movie duration (fixes HLS live/event buffered duration showing 10-15m instead of 2h+)
   const trueDurationSec = useMemo(() => {
@@ -429,6 +508,50 @@ export function PlayerPage() {
     sessionIdRef.current = nextStream.session_id || null;
     setStreamInfo(nextStream);
     setCurrentTimeSec(clamped);
+  };
+
+  const jumpToReviewScene = async (nextIdx: number) => {
+    if (nextIdx >= reviewQueue.length) {
+      reviewReadySegIdRef.current = null;
+      videoRef.current?.pause();
+      setReviewDone(true);
+      addToast(`Finished reviewing all ${reviewQueue.length} filtered scene(s).`, 'success');
+      return;
+    }
+    const clampedIdx = Math.max(0, nextIdx);
+    const nextSeg = reviewQueue[clampedIdx];
+    reviewJumpingRef.current = true;
+    reviewReadySegIdRef.current = nextSeg.id;
+    setReviewIndex(clampedIdx);
+    setReviewDone(false);
+    const targetSec = Math.max(0, (nextSeg.start_ms - 2000) / 1000);
+    try {
+      await seekToAbsSec(targetSec);
+      void videoRef.current?.play().catch(() => {});
+    } finally {
+      window.setTimeout(() => {
+        reviewJumpingRef.current = false;
+      }, 600);
+    }
+  };
+
+  const skipCurrentReviewScene = () => {
+    if (!currentReviewSeg) return;
+    const targetSec = (currentReviewSeg.end_ms + 50) / 1000;
+    reviewReadySegIdRef.current = null;
+    setReviewActive(false);
+    setReviewDone(false);
+    addToast('Skipped scene — resumed filtered playback.', 'info');
+    void seekToAbsSec(targetSec);
+  };
+
+  const closeReviewMode = () => {
+    reviewReadySegIdRef.current = null;
+    setReviewActive(false);
+    setReviewDone(false);
+    if (item) {
+      navigate(`/media/${item.id}`);
+    }
   };
 
   const togglePlay = () => {
@@ -804,6 +927,70 @@ export function PlayerPage() {
               </button>
             </div>
           )}
+
+        {/* Admin Back-to-Back Filtered Scenes Review Bar (Next / Skip / Close) */}
+        {reviewActive && reviewQueue.length > 0 && (
+          <div className="absolute bottom-24 right-4 z-30 flex max-w-[calc(100%-2rem)] flex-wrap items-center gap-2 rounded-xl border border-amber-500/45 bg-zinc-950/90 px-3 py-2 text-xs text-white shadow-2xl backdrop-blur">
+            <div className="min-w-0 pr-1">
+              {reviewDone || !currentReviewSeg ? (
+                <div className="font-semibold text-emerald-400">
+                  All {reviewQueue.length} scene{reviewQueue.length === 1 ? '' : 's'} reviewed
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
+                    Scene {safeReviewIdx + 1}/{reviewQueue.length}
+                  </span>
+                  <span className="font-semibold truncate max-w-[160px]">
+                    {getSubcategoryLabel(currentReviewSeg.category, currentReviewSeg.subcategory) ||
+                      getCategoryLabel(currentReviewSeg.category)}
+                  </span>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    {formatTimestamp(currentReviewSeg.start_ms)} – {formatTimestamp(currentReviewSeg.end_ms)}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {!reviewDone && currentReviewSeg && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void jumpToReviewScene(safeReviewIdx + 1)}
+                    title={
+                      safeReviewIdx + 1 < reviewQueue.length
+                        ? 'Jump to the next filtered scene (2s pre-roll)'
+                        : 'Finish reviewing scenes'
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-500"
+                  >
+                    {safeReviewIdx + 1 < reviewQueue.length ? 'Next' : 'Finish'}
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={skipCurrentReviewScene}
+                    title="Skip past this scene and resume normal filtered playback"
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-amber-400"
+                  >
+                    <SkipForward className="h-3.5 w-3.5" />
+                    Skip
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={closeReviewMode}
+                title="Close review mode and return to media details"
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-medium text-zinc-200 hover:bg-zinc-800 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+                Close
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Top Gradient Bar: Title + Ends At Clock */}
         <div

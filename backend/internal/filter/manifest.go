@@ -867,13 +867,16 @@ func (r *JobRunner) completeJob(jobID, fileID, filterPath, engineUsed string, ma
 // NormalizeEngine normalizes an AI engine name for filter_cache keys.
 func NormalizeEngine(engine string) string {
 	e := strings.ToLower(strings.TrimSpace(engine))
-	if e == "" {
+	switch {
+	case e == "":
 		return ""
-	}
-	if strings.HasPrefix(e, "none") {
+	case strings.HasPrefix(e, "none"):
 		return "none"
+	case e == "onnx_llm" || strings.HasPrefix(e, "onnx + subtitle") || strings.HasPrefix(e, "hybrid") || strings.HasPrefix(e, "ollama") || strings.HasPrefix(e, "external"):
+		return "onnx_llm"
+	default:
+		return "onnx"
 	}
-	return "onnx"
 }
 
 // ResolveMediaKey returns a stable cache key (TMDB movie/episode ID or file hash) plus runtimeMS and filterPath.

@@ -66,8 +66,12 @@ export function MediaDetailPage() {
   const [cachedEngines, setCachedEngines] = useState<string[]>([]);
   const [runtimePrompt, setRuntimePrompt] = useState<{ engine: string; message: string } | null>(null);
 
-  // Admin PIN modal for unfiltered scene preview
-  const [pendingPreviewSeg, setPendingPreviewSeg] = useState<FilterSegment | null>(null);
+  // Admin PIN modal for unfiltered scene preview / back-to-back review
+  const [pendingPreviewTarget, setPendingPreviewTarget] = useState<
+    | { type: 'single'; seg: FilterSegment }
+    | { type: 'review'; category: string | null; count: number; firstSeg: FilterSegment }
+    | null
+  >(null);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
   const [verifyingPin, setVerifyingPin] = useState(false);
@@ -223,18 +227,41 @@ export function MediaDetailPage() {
     }
   };
 
+  const openReviewPrompt = (category: string | null) => {
+    if (!manifest?.segments?.length) return;
+    const filtered = manifest.segments
+      .filter((seg) => !category || seg.category === category)
+      .slice()
+      .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+    if (!filtered.length) return;
+    setPinInput('');
+    setPinError('');
+    setPendingPreviewTarget({
+      type: 'review',
+      category,
+      count: filtered.length,
+      firstSeg: filtered[0],
+    });
+  };
+
   const onConfirmPreviewPin = async (e: FormEvent) => {
     e.preventDefault();
-    if (!item || !pendingPreviewSeg) return;
+    if (!item || !pendingPreviewTarget) return;
     setPinError('');
     setVerifyingPin(true);
     try {
       await api.verifyAdminPIN(user?.has_pin ? { pin: pinInput } : { password: pinInput });
-      const startSec = Math.max(0, Math.floor(pendingPreviewSeg.start_ms / 1000) - 3);
-      const segId = pendingPreviewSeg.id;
-      setPendingPreviewSeg(null);
+      const target = pendingPreviewTarget;
+      setPendingPreviewTarget(null);
       setPinInput('');
-      navigate(`/play/${item.id}?t=${startSec}&preview=${encodeURIComponent(segId)}`);
+      if (target.type === 'single') {
+        const startSec = Math.max(0, Math.floor(target.seg.start_ms / 1000) - 3);
+        navigate(`/play/${item.id}?t=${startSec}&preview=${encodeURIComponent(target.seg.id)}`);
+      } else {
+        const startSec = Math.max(0, Math.floor(target.firstSeg.start_ms / 1000) - 2);
+        const catQS = target.category ? `&cat=${encodeURIComponent(target.category)}` : '';
+        navigate(`/play/${item.id}?t=${startSec}&review=1${catQS}`);
+      }
     } catch (err) {
       setPinError(err instanceof Error ? err.message : 'Verification failed');
     } finally {
@@ -410,6 +437,20 @@ export function MediaDetailPage() {
                         Start Over
                       </button>
                     )}
+
+                    {isAdmin && manifestStatus === 'present' && !!manifest?.segments?.length && (
+                      <button
+                        type="button"
+                        disabled={generating}
+                        onClick={() => openReviewPrompt(null)}
+                        title="Admin PIN required: watch all filtered scenes back-to-back with Next, Skip, and Close controls"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs font-semibold text-amber-400 hover:bg-amber-500/20 disabled:opacity-45"
+                      >
+                        <Lock className="h-3.5 w-3.5" />
+                        <Eye className="h-3.5 w-3.5" />
+                        Review Filtered ({manifest.segments.length})
+                      </button>
+                    )}
                   </>
                 );
               })()}
@@ -424,7 +465,8 @@ export function MediaDetailPage() {
                   className="rounded-xl border border-zinc-300 bg-white px-3 py-3 text-xs font-medium dark:border-zinc-700 dark:bg-zinc-900 disabled:opacity-50"
                 >
                   <option value="default">AI Engine: Default (Server Setting)</option>
-                  <option value="onnx">ONNX CLIP + Subtitle Text AI{cachedEngines.includes('onnx') ? ' ✓ Cached' : ''}</option>
+                  <option value="onnx">Fast CPU (ONNX CLIP){cachedEngines.includes('onnx') ? ' ✓ Cached' : ''}</option>
+                  <option value="onnx_llm">ONNX + Subtitle Text LLM{cachedEngines.includes('onnx_llm') ? ' ✓ Cached' : ''}</option>
                   <option value="none">No AI (Subtitles + Flash Only){cachedEngines.includes('none') ? ' ✓ Cached' : ''}</option>
                 </select>
                 <button
@@ -592,6 +634,20 @@ export function MediaDetailPage() {
                     {getCategoryLabel(catId)} ({count})
                   </button>
                 ))}
+                {isAdmin && !!manifest?.segments?.length && (
+                  <button
+                    type="button"
+                    onClick={() => openReviewPrompt(selectedCategory)}
+                    title="Admin PIN required: watch these filtered scenes back-to-back"
+                    className="ml-auto inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-xs font-medium text-amber-400 hover:bg-amber-500/20"
+                  >
+                    <Lock className="h-3 w-3" />
+                    <Eye className="h-3 w-3" />
+                    {selectedCategory
+                      ? `Review ${getCategoryLabel(selectedCategory)} (${manifest.segments.filter((s) => s.category === selectedCategory).length})`
+                      : `Review All (${manifest.segments.length})`}
+                  </button>
+                )}
               </div>
             )}
 
@@ -649,7 +705,7 @@ export function MediaDetailPage() {
                               onClick={() => {
                                 setPinInput('');
                                 setPinError('');
-                                setPendingPreviewSeg(seg);
+                                setPendingPreviewTarget({ type: 'single', seg });
                               }}
                               title="Admin PIN required: inspect this scene unfiltered, then continue filtered playback"
                               className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-400 hover:bg-amber-500/20"
@@ -693,8 +749,8 @@ export function MediaDetailPage() {
         )}
       </section>
 
-      {/* Admin PIN Verification Modal for Unfiltered Scene Preview */}
-      {pendingPreviewSeg && (
+      {/* Admin PIN Verification Modal for Unfiltered Scene Preview / Back-to-Back Review */}
+      {pendingPreviewTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900 p-6 text-white shadow-2xl space-y-4">
             <div className="flex items-start justify-between gap-3">
@@ -703,14 +759,27 @@ export function MediaDetailPage() {
                 <div>
                   <h3 className="text-sm font-semibold">Admin PIN Required</h3>
                   <p className="text-xs text-zinc-400">
-                    Verify to preview {getCategoryLabel(pendingPreviewSeg.category)} (
-                    {formatTimestamp(pendingPreviewSeg.start_ms)} – {formatTimestamp(pendingPreviewSeg.end_ms)})
+                    {pendingPreviewTarget.type === 'single' ? (
+                      <>
+                        Verify to preview {getCategoryLabel(pendingPreviewTarget.seg.category)} (
+                        {formatTimestamp(pendingPreviewTarget.seg.start_ms)} –{' '}
+                        {formatTimestamp(pendingPreviewTarget.seg.end_ms)})
+                      </>
+                    ) : (
+                      <>
+                        Verify to watch {pendingPreviewTarget.count} filtered scene
+                        {pendingPreviewTarget.count === 1 ? '' : 's'} back-to-back
+                        {pendingPreviewTarget.category
+                          ? ` (${getCategoryLabel(pendingPreviewTarget.category)})`
+                          : ''}
+                      </>
+                    )}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setPendingPreviewSeg(null)}
+                onClick={() => setPendingPreviewTarget(null)}
                 className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
               >
                 <X className="h-4 w-4" />
@@ -741,7 +810,7 @@ export function MediaDetailPage() {
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => setPendingPreviewSeg(null)}
+                  onClick={() => setPendingPreviewTarget(null)}
                   className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
                 >
                   Cancel
@@ -751,7 +820,11 @@ export function MediaDetailPage() {
                   disabled={verifyingPin}
                   className="rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
                 >
-                  {verifyingPin ? 'Verifying…' : 'Unlock & Preview'}
+                  {verifyingPin
+                    ? 'Verifying…'
+                    : pendingPreviewTarget.type === 'review'
+                    ? 'Unlock & Review'
+                    : 'Unlock & Preview'}
                 </button>
               </div>
             </form>

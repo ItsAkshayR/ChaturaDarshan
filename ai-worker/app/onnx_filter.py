@@ -22,19 +22,15 @@ FILES = {
     "tokenizer": ("tokenizer.json", f"{HF_BASE}/tokenizer.json"),
 }
 
-# Benign contrast prompts so neutral cinema frames (dialogue, landscapes, night scenes, credits)
-# don't trigger false positives.
+# Benign contrast prompts: strictly neutral scenes that do NOT overlap with hugging, kissing, or dim bedrooms.
 BENIGN_PROMPTS = [
-    "a movie still of two people having a normal calm conversation indoors",
-    "a close-up portrait of an actor talking, thinking, or looking serious",
-    "two people smiling, shaking hands, or hugging politely as friends or family",
-    "a scenic landscape, building exterior, or city street in daylight or night",
-    "a dark dimly lit room, hallway, or night scene with normal people",
-    "people eating dinner, drinking coffee or water, walking, or working in an office",
-    "people running, playing sports, or dancing happily at a normal party",
+    "a movie still of two people sitting apart having a calm conversation at a table",
+    "a close-up portrait of a single fully clothed actor talking or looking serious",
+    "a scenic landscape, building exterior, or city street in daylight",
+    "people eating dinner, drinking coffee, or working at a desk in an office",
+    "people walking outdoors in a park or on a sidewalk",
     "cars driving normally on a road or highway",
-    "a crowd of people in a public place, courtroom, or classroom",
-    "a doctor or nurse talking calmly in a clean hospital room",
+    "a courtroom, classroom, or conference room with clothed people",
     "opening or closing movie credits text on a dark screen",
 ]
 
@@ -45,18 +41,26 @@ CATEGORY_PROMPTS: dict[str, list[tuple[str, str]]] = {
         ("affection_touch", "movie scene of a couple hugging warmly or holding hands"),
         ("cheek_forehead_kiss", "gentle kiss on the cheek or forehead"),
         ("romantic_kiss", "two people kissing on the lips, romantic kiss"),
+        ("romantic_kiss", "close up of a man and woman kissing on the mouth"),
+        ("romantic_kiss", "couple embracing and kissing passionately"),
         ("making_out", "couple making out intensely on a bed or couch"),
-        ("implied_sex", "intimate bedroom scene under sheets, silhouette of couple having sex"),
+        ("making_out", "man and woman passionately embracing and kissing on a bed"),
+        ("implied_sex", "intimate bedroom scene under bedsheets, couple having sex"),
+        ("implied_sex", "silhouette or naked shoulders of couple in bed intimacy"),
         ("explicit_sex", "explicit sexual intercourse, naked couple in sexual act"),
         ("sexual_assault", "non-consensual sexual assault, person forcing themselves on another"),
     ],
     "nudity_modesty": [
-        ("male_shirtless", "shirtless bare-chested man without a shirt"),
+        ("male_shirtless", "shirtless bare-chested man without a shirt, bare male torso"),
+        ("male_shirtless", "man with bare chest at beach, bedroom, or shower"),
         ("male_underwear_swimwear", "man wearing only underwear, briefs, or tight swimwear"),
         ("male_explicit_nudity", "explicit male nudity, naked man with exposed genitals or bare buttocks"),
-        ("female_revealing_attire", "woman in revealing bikini, lingerie, or cleavage-baring outfit"),
+        ("female_revealing_attire", "woman in revealing bikini, lingerie, bra, or cleavage-baring outfit"),
+        ("female_revealing_attire", "woman wearing low-cut dress, swimsuit, or underwear"),
         ("female_partial_nudity", "topless woman, bare breasts, or partial female nudity"),
+        ("female_partial_nudity", "woman undressing, bare back, or exposed chest"),
         ("female_explicit_nudity", "explicit full frontal female nudity, completely naked woman"),
+        ("female_explicit_nudity", "naked woman bare body in shower or bedroom"),
         ("suggestive_dancing", "sensual provocative dancing, pole dancing, or striptease"),
     ],
     "violence_combat": [
@@ -339,15 +343,18 @@ def score_frame(
                 best_cat = cat
                 best_sub = sub
 
-    if best_cat == "none" or best_sim < 0.22:
+    high_recall = best_cat in ("romance_intimacy", "nudity_modesty")
+    sim_floor = 0.20 if high_recall else 0.22
+    margin_bias = 0.0 if high_recall else 0.015
+
+    if best_cat == "none" or best_sim < sim_floor:
         return {
             "category": "none",
             "subcategory": "",
             "confidence": 0.0,
         }
 
-    # Exact 2-way softmax with a +0.01 benign margin bias so ties stay < 0.50
-    margin = max(-20.0, min(20.0, 35.0 * (best_sim - best_benign_sim - 0.01)))
+    margin = max(-20.0, min(20.0, 35.0 * (best_sim - best_benign_sim - margin_bias)))
     rel_conf = 1.0 / (1.0 + float(np.exp(-margin)))
     return {
         "category": best_cat,

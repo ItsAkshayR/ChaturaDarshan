@@ -39,7 +39,7 @@ export function SettingsPage() {
   const [ollamaURL, setOllamaURL] = useState('');
   const [ollamaModel, setOllamaModel] = useState('');
   const [sampleInterval, setSampleInterval] = useState('2');
-  const [aiEngine, setAiEngine] = useState<'onnx' | 'hybrid' | 'ollama' | 'external' | 'none'>('ollama');
+  const [aiEngine, setAiEngine] = useState<'onnx' | 'onnx_llm' | 'none'>('onnx');
   const [gridSize, setGridSize] = useState<string>('3');
   const [aiConcurrency, setAiConcurrency] = useState<string>('2');
   const [aiOnnxConcurrency, setAiOnnxConcurrency] = useState<string>('2');
@@ -106,7 +106,14 @@ export function SettingsPage() {
       const rawEngine = (s.settings.ai_engine || '').toLowerCase();
       if (rawEngine === 'none') {
         setAiEngine('none');
-      } else if (rawEngine) {
+      } else if (
+        rawEngine === 'onnx_llm' ||
+        rawEngine === 'hybrid' ||
+        rawEngine === 'ollama' ||
+        rawEngine === 'external'
+      ) {
+        setAiEngine('onnx_llm');
+      } else if (rawEngine === 'onnx') {
         setAiEngine('onnx');
       } else {
         setAiEngine(fp.ai_mode === 'none' ? 'none' : 'onnx');
@@ -594,10 +601,11 @@ export function SettingsPage() {
                 </p>
             <form onSubmit={onSaveIntegrations} className="space-y-4">
               {/* AI Engine Mode */}
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 {[
-                  { id: 'onnx', label: 'ONNX CLIP + Subtitle Text AI (Recommended)', desc: 'Fast CPU visual scan + optional Text LLM subtitle context' },
-                  { id: 'none', label: 'No AI (Subtitles + Flash Only)', desc: 'Wordlist & FFmpeg flashing-lights only' },
+                  { id: 'onnx', label: 'Fast CPU (ONNX CLIP)', desc: 'Pure ONNX visual + flash/wordlist (~30–60s)' },
+                  { id: 'onnx_llm', label: 'ONNX + Subtitle Text LLM', desc: 'ONNX visual + Text LLM dialogue & context check' },
+                  { id: 'none', label: 'No AI', desc: 'Wordlist & FFmpeg flashing-lights only' },
                 ].map((opt) => (
                   <button
                     key={opt.id}
@@ -617,7 +625,7 @@ export function SettingsPage() {
 
               {/* Scan Accuracy Preset + TMDB Key */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                {aiEngine === 'onnx' && (
+                {aiEngine !== 'none' && (
                   <div className="sm:col-span-2">
                     <label className="mb-1 block text-xs font-medium text-zinc-500">Scan Accuracy Preset</label>
                     <div className="grid grid-cols-3 gap-2">
@@ -661,11 +669,11 @@ export function SettingsPage() {
                 </div>
               </div>
 
-              {/* Optional Text LLM for Subtitle Context & Dialogue Filtering */}
-              {aiEngine === 'onnx' && (
+              {/* Subtitle Text LLM (Context & Dialogue AI) */}
+              {aiEngine === 'onnx_llm' && (
                 <div className="space-y-3 rounded-lg border border-zinc-200 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold">Optional Subtitle Text LLM (Context &amp; Dialogue AI)</span>
+                    <span className="text-xs font-semibold">Subtitle Text LLM (Context &amp; Dialogue AI)</span>
                     <span className="text-[11px] text-zinc-500">Text-only: sends subtitle lines (never video frames)</span>
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
